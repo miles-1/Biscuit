@@ -314,6 +314,7 @@ function pickFile(inputId, acceptExts) {
     currentPickerFolderMode = false;
     const useFolderBtn = document.getElementById('file-picker-use-folder');
     if (useFolderBtn) useFolderBtn.classList.add('hidden');
+    setFilePickerTitle('Select File');
     filePicker.classList.remove('hidden');
     loadFilePickerDir(lastPickerDir);
 }
@@ -324,8 +325,24 @@ function pickFolder(inputId) {
     currentPickerFolderMode = true;
     const useFolderBtn = document.getElementById('file-picker-use-folder');
     if (useFolderBtn) useFolderBtn.classList.remove('hidden');
+    setFilePickerTitle('Select Folder');
     filePicker.classList.remove('hidden');
     loadFilePickerDir(lastPickerDir);
+}
+
+// Scans are one file (multi-page TIFF/PDF or a single image) or a whole folder of them.
+function pickScanSource(inputId) {
+    pickFile(inputId, SCAN_SOURCE_EXTS);
+    const useFolderBtn = document.getElementById('file-picker-use-folder');
+    if (useFolderBtn) useFolderBtn.classList.remove('hidden');
+    setFilePickerTitle('Select Scan File or Folder');
+}
+
+const SCAN_SOURCE_EXTS = ['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.pdf'];
+
+function setFilePickerTitle(text) {
+    const title = document.getElementById('file-picker-title');
+    if (title) title.textContent = text;
 }
 
 function useCurrentPickerFolder() {
@@ -728,7 +745,7 @@ async function processScans() {
             if (succeeded) {
                 bustScanImageCache();
                 // Verify Scans only fixes data matrix / anchor reads, which this mode never does.
-                if (!nonBiscuit) openVerifyPrompt();
+                if (!nonBiscuit) offerVerifyScans();
             }
             ws.close(1000, "Run complete");
         }

@@ -6,3 +6,4 @@ build/
 *.icns
 *.sysimage
 
+vendor/codemirror/node_modules/

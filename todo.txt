@@ -1,37 +1,42 @@
-- [ ] Data validation UI for namereader
 - [ ] moving to Use Sections (or back?) can preserve questions written thus far
 - [ ] user does not call close on web socket?
 - [ ] make sure to delete temp folders from julia and from archives
 - [ ] slide window resize between left and right
-- [ ] ability to copy notes from other file
+- [ ] ability to copy notes from other file?
 - [ ] make better randomizer to fill pages - get q heights by query
 - [ ] caffeinate on train
 - [ ] original images 14.1 MB, annotated are 110.7 MB. Also, tiff size all over. How to control better?
 - [ ] pinpoint slowdowns, large files
 	- [ ] verify scans and finalize take forever
 	- [ ] first load of directory/file select modal takes too long
-- [ ] Verify Scans shows count of how many need to be completed
 - [ ] be able to manage google drive folders/files using auxilliary function?
-- [ ] allow discard changes for moving away from verify scans
 - [ ] add (full points) option as alternative to (-N)?
 - [ ] why does it take so long to load files/folders first time?
-- [ ] keyboard shortcuts like alt + up/down, ctrl + D, etc
 - [ ] preview test & section intros
-- [ ] generate random arrays of numbers option
 - [ ] collapsable sections in assignment builder
 - [ ] change section # to match zero-indexing
-- [ ] ignore ctrl + S
-- [ ] hide section intros into plus symbols as is done overall
 - [ ] why does pdf conversion take so long
-- [ ] Merge Browse File and Browse Folder in Process Scan, allow selection of either, but not multiple files.
-- [ ] Move the "Next blah (x remaining)" buttons to be below the drop downs.
 - [ ] offending anchors highlighted differently in Verify Scans, live update of if they will be rejected in the reverify, way to force accept anchors, error if reverify doesn't work
+	- [ ] auto-detected anchors: replace the "every anchor within 10% of page width from an edge" rule (anchors_have_implausible_geometry) with a fit check — after the homography, reject if detected anchors land more than a few px from where the printed layout puts them. Shrunken / wide-margin scans would then pass automatically while false detections (ink blobs) still fail.
 - [ ] way to edit scans of particular pages in grading?
-- [ ] line above and below shuffle in top-level settings in assn builder
 
 COMPLETED, UNTESTED
+- [x] missing pages: annotated pages saved by page number; Verify Scans opens if pages with questions are missing; "Omit Missing Pages" (grayed while pages are unidentified/failed) or Go Back; blank missing pages omitted automatically
+- [x] grading/name panes show dashed "Missing Page Scan" placeholders; q-line at the printed position; MC/TF on missing pages must be picked by hand
+- [x] feedback PDF: omitted pages marked with * and a grader note; yellow partial-credit cells; question IDs / arrows link between scores, notes, and scan
+- [x] hand-placed anchors in Verify Scans skip the near-the-edge check (min anchors now 6, matching processing)
+- [x] CodeMirror editor on every Typst field (click to edit; undo history cleared on leaving): VS Code shortcuts (alt + up/down, ctrl + D, multi-cursor, ctrl + /, ...). Rebuild bundle: cd vendor/codemirror && npm install && npm run build
+- [x] Merge Browse File and Browse Folder in Process Scan, allow selection of either, but not multiple files.
+- [x] line above and below shuffle in top-level settings in assn builder
+- [x] Move the "Next blah (x remaining)" buttons to be below the drop downs.
+- [x] hide section intros into plus symbols as is done overall
 - [x] toggle preview option between seeing example and key
+- [x] allow discard changes for moving away from verify scans
+- [x] implement ctrl + S
+- [x] generate random arrays of numbers option
 - [x] instead of vars and secondary vars per question, generate global vars and allow arbitrary code (Global Vars panel: random vars + general vars)
+- [x] Verify Scans shows count of how many need to be completed
+- [x] Data validation UI for namereader
 - [x] keys render random-var questions with version 0's values, listed at the top of the key
 - [x] fill-in-the-blank / essay correct answers are Typst markup; grading shows them as rendered SVGs
 - [x] remove Margin and Section Numbering from the builder (hard-coded 1.5cm and [1])

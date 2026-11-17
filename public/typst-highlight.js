@@ -62,11 +62,13 @@ function wrapTypstMarkupField(el) {
         pre.scrollLeft = el.scrollLeft;
     };
     el.addEventListener("input", sync);
+    el.addEventListener("typst-highlight-sync", sync);
     el.addEventListener("scroll", () => {
         pre.scrollTop = el.scrollTop;
         pre.scrollLeft = el.scrollLeft;
     });
     sync();
+    if (typeof attachTypstEditor === "function") attachTypstEditor(el);
 }
 
 function enhanceTypstMarkupFields(root) {

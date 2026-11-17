@@ -557,7 +557,7 @@ function renderTopLevelSettingsHtml() {
                 </div>
             </div>
 
-            <div class="builder-checkbox-row">
+            <div class="builder-checkbox-row builder-shuffle-settings-row">
                 <span class="builder-checkbox-row-label">Shuffle</span>
                 <label class="builder-checkbox-label">
                     <input type="checkbox" id="builder-shuffle-s" ${m.shuffle_sections ? 'checked' : ''} ${m.use_sections ? '' : 'disabled'}>
@@ -1823,6 +1823,21 @@ function openSaveMasterModal() {
     if (status) status.textContent = '';
     modal.classList.remove('hidden');
 }
+
+// Ctrl+S / Cmd+S in the builder does what the Save button does; pressed again in the save
+// dialog it confirms. Captured so a focused textarea cannot swallow it.
+document.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== 's') return;
+    const builder = document.getElementById('builder-sec');
+    if (!builder || builder.classList.contains('hidden')) return;
+    e.preventDefault();
+    const modal = document.getElementById('save-master-modal');
+    if (modal && !modal.classList.contains('hidden')) {
+        confirmSaveMaster();
+    } else if (!isAnyModalOpen()) {
+        openSaveMasterModal();
+    }
+}, true);
 
 function closeSaveMasterModal() {
     const modal = document.getElementById('save-master-modal');

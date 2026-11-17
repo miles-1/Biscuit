@@ -233,7 +233,8 @@ function extract_tiff_data(
             (; assn_id=Int64(c["assn_id"]), page=Int64(c["page"]))
         end
 
-        tiff_anchors = if !isnothing(c) && haskey(c, "tiff_anchors")
+        manual_anchors = !isnothing(c) && haskey(c, "tiff_anchors")
+        tiff_anchors = if manual_anchors
             pts = [Tuple(Float64.(a)) for a in c["tiff_anchors"]]
             _correction_rotates_page(c) ? rotate_points_180(pts, w, h) : pts
         else
@@ -248,7 +249,7 @@ function extract_tiff_data(
         end
         (; assn_id, page) = dm_data
         println(" "^4 * "Assn $assn_id, page $page")
-        push!(decoded, (; ppage_indx, assn_id, page, tiff_anchors, w, h))
+        push!(decoded, (; ppage_indx, assn_id, page, tiff_anchors, w, h, manual_anchors))
     end
 
     pair_to_pages = Dict{Tuple{Int64, Int64}, Vector{Int64}}()
@@ -276,7 +277,7 @@ function extract_tiff_data(
         if error_kind === nothing
             assn_id_dict = get!(() -> Dict{Int64, NamedTuple}(), tiff_data, d.assn_id)
             ppage_dict[d.ppage_indx] = (d.assn_id, d.page)
-            assn_id_dict[d.page] = (; tiff_anchors=d.tiff_anchors, w=d.w, h=d.h)
+            assn_id_dict[d.page] = (; tiff_anchors=d.tiff_anchors, w=d.w, h=d.h, manual_anchors=d.manual_anchors)
             continue
         end
         if error_kind != "duplicate"
@@ -337,8 +338,11 @@ function get_mapped_data(
             num_anchors = length(anchors)
             num_questions = length(q_heights)
             # Reject too few detections, more detections than PDF anchors, clustered
-            # detections, or hits that are not near a page edge.
-            bad_anchor_geometry = anchors_have_implausible_geometry(tiff_anchors, w, h)
+            # detections, or hits that are not near a page edge. The geometry check targets
+            # false detections, so anchors placed by hand in Verify Scans skip it (wide-margin
+            # or shrunken scans put real anchors far from the edge).
+            manual_anchors = get(p_dict, :manual_anchors, false)
+            bad_anchor_geometry = !manual_anchors && anchors_have_implausible_geometry(tiff_anchors, w, h)
             is_major_anchor_mismatch = num_tiff_anchors < 6 || num_tiff_anchors > num_anchors || bad_anchor_geometry
             H = nothing
             if !is_major_anchor_mismatch && !isempty(anchors)
@@ -656,19 +660,21 @@ function get_answer_text(a)::String
     end 
 end
 
+# `marked_frames` holds `(ppage_indx, frame, file_number)`: the assignment page number for
+# identified pages, so a missing page leaves a gap instead of shifting later pages onto its
+# number, and the scan page index for unidentified ones.
 function save_annotated_assn(
-    marked_frames::Vector{Tuple{Int64, AbstractArray{UInt8, 3}}},
+    marked_frames::Vector{Tuple{Int64, AbstractArray{UInt8, 3}, Int64}},
     assn_id::Union{Int64, Nothing};
     output_dir::String,
     scan_results::Vector{Dict{String, Any}},
-    name_by_ppage::Bool=false,
 )::Nothing
     if isempty(marked_frames) return nothing end
     dir_name = isnothing(assn_id) ? "unidentified" : "assn_$assn_id"
     test_dir = joinpath(output_dir, dir_name)
     mkpath(test_dir)
-    for (i, (ppage_indx, frame)) in enumerate(marked_frames)
-        file_name = string(lpad(name_by_ppage ? ppage_indx : i, 4, '0'), ".png")
+    for (ppage_indx, frame, file_number) in marked_frames
+        file_name = string(lpad(file_number, 4, '0'), ".png")
         file_path = joinpath(test_dir, file_name)
         cv.imwrite(file_path, frame)
         for res in scan_results
@@ -704,7 +710,7 @@ function generate_marked_tiffs(
     # the next assignment, and delete the assignment folder on resume — so page 89's
     # `assn_X/0001.png` was later overwritten with page 90's pixels.
     identified_frames = Dict{Int64, Vector{Tuple{Int64, AbstractArray{UInt8, 3}, Int64}}}()
-    unidentified_frames = Tuple{Int64, AbstractArray{UInt8, 3}}[]
+    unidentified_frames = Tuple{Int64, AbstractArray{UInt8, 3}, Int64}[]
     seen_assn = Set{Int64}()
     for (ppage_indx, frame_cv) in enumerate(pages)
         frame_cv = maybe_corrected_page(frame_cv, corrections, ppage_indx)
@@ -788,43 +794,52 @@ function generate_marked_tiffs(
                 cv.drawMarker(frame_cv, cv.Point{Int32}(round(Int32, ax), round(Int32, ay)), blue, markerType=cv.MARKER_SQUARE, markerSize=25, thickness=3)
             end
             push!(scan_results, page_info)
-            push!(unidentified_frames, (ppage_indx, frame_cv))
+            push!(unidentified_frames, (ppage_indx, frame_cv, ppage_indx))
         end
     end
     for assn_id in sort!(collect(keys(identified_frames)))
         frames = identified_frames[assn_id]
         sort!(frames; by = t -> (t[3], t[1]))
-        batch = Tuple{Int64, AbstractArray{UInt8, 3}}[]
-        for (ppage_indx, frame, _) in frames
-            push!(batch, (ppage_indx, frame))
-        end
-        save_annotated_assn(batch, assn_id; output_dir, scan_results)
+        save_annotated_assn(frames, assn_id; output_dir, scan_results)
     end
-    save_annotated_assn(unidentified_frames, nothing; output_dir, scan_results, name_by_ppage=true)
+    save_annotated_assn(unidentified_frames, nothing; output_dir, scan_results)
     
     # Save scan_results.json
     open(joinpath(output_dir, "scan_results.json"), "w") do f
         json_print(f, scan_results)
     end
-    write_assn_page_counts(output_dir)
+    write_assn_scanned_pages(output_dir)
     return nothing
 end
 
-function write_assn_page_counts(annotated_dir::String)::Nothing
+# Page numbers present in each `annotated/assn_<id>/` folder, written next to `annotated/` as
+# `assn_scanned_pages.json` (`{"<assn id>": [1, 3, ...]}`) for the feedback PDFs.
+function annotated_scanned_pages(assn_dir::AbstractString)::Vector{Int64}
+    isdir(assn_dir) || return Int64[]
+    pages = Int64[]
+    for fname in readdir(assn_dir)
+        m = match(r"^(\d+)\.png$"i, fname)
+        m === nothing || push!(pages, parse(Int64, m.captures[1]))
+    end
+    return sort!(pages)
+end
+
+function write_assn_scanned_pages(annotated_dir::String)::String
     annotated_dir = abspath(annotated_dir)
-    counts = Dict{String, Int}()
-    isdir(annotated_dir) || return nothing
-    for name in readdir(annotated_dir)
-        startswith(name, "assn_") || continue
-        dir = joinpath(annotated_dir, name)
-        isdir(dir) || continue
-        n = count(fname -> endswith(lowercase(fname), ".png"), readdir(dir))
-        counts[String(name[6:end])] = n
+    scanned = Dict{String, Vector{Int64}}()
+    if isdir(annotated_dir)
+        for name in readdir(annotated_dir)
+            startswith(name, "assn_") || continue
+            dir = joinpath(annotated_dir, name)
+            isdir(dir) || continue
+            scanned[String(name[6:end])] = annotated_scanned_pages(dir)
+        end
     end
-    open(joinpath(dirname(annotated_dir), "assn_page_counts.json"), "w") do f
-        json_print(f, counts)
+    out_file = joinpath(dirname(annotated_dir), "assn_scanned_pages.json")
+    open(out_file, "w") do f
+        json_print(f, scanned)
     end
-    return nothing
+    return out_file
 end
 
 const NAME_BOX_WARP_WIDTH = 539 # original box is 200ptx40pt with 2pt inset, so scale by 2.75
@@ -1324,7 +1339,7 @@ function _process_non_biscuit_pages(
 
         annotated_dir = joinpath(build_dir, "annotated")
         _write_non_biscuit_annotated(pages, annotated_dir; pages_per_student=per_student)
-        write_assn_page_counts(annotated_dir)
+        write_assn_scanned_pages(annotated_dir)
 
         if class_csv_file !== nothing
             cp(class_csv_file, joinpath(build_dir, basename(class_csv_file)); force=true)

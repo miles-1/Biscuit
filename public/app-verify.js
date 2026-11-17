@@ -4,12 +4,16 @@ let verifyCorrections = {};
 let verifyAnchors = [];
 let verifyFlip180 = false;
 let verifyDirtyBaseline = null;
+// assn id -> { page: number of questions } for every assignment version in the archive.
+let verifyPageLayout = {};
 
-const VERIFY_MIN_ANCHORS = 4;
+// Processing needs at least 6 anchors for a page's perspective fit.
+const VERIFY_MIN_ANCHORS = 6;
 
 function resetVerifySessionState() {
     verifyScanResults = [];
     verifyCorrections = {};
+    verifyPageLayout = {};
     verifyAnchors = [];
     verifyFlip180 = false;
     verifyDirtyBaseline = null;
@@ -54,15 +58,40 @@ function confirmLeaveVerifyScans() {
     return true;
 }
 
-// Entry point when clicking "Verify Scans"
-async function startVerifyScans() {
-    // Process Scans writes `{dir}/{new name}.assn`, falling back to the .assnversions stem.
+// Process Scans writes `{dir}/{new name}.assn`, falling back to the .assnversions stem.
+function processedAssnPath() {
     const versionsPath = document.getElementById('proc-assnversions-path').value;
     const newName = document.getElementById('proc-new-name').value.trim();
     const parts = splitPath(versionsPath);
     const dir = parts.dir && parts.dir !== "." ? parts.dir : ".";
     const stem = newName || stripExtension(parts.file, ".assnversions");
-    const assnPath = !stem ? "" : (dir === "." ? `${stem}.assn` : `${dir}/${stem}.assn`);
+    return !stem ? "" : (dir === "." ? `${stem}.assn` : `${dir}/${stem}.assn`);
+}
+
+// After processing: go straight to Verify Scans when pages need fixing, otherwise just offer it.
+async function offerVerifyScans() {
+    let needsReview = null;
+    try {
+        const res = await fetch('/api/scan_review_count', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ assn_file: processedAssnPath() }),
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'success') needsReview = data.needs_review;
+    } catch (e) {
+        // Fall back to asking.
+    }
+    if (needsReview > 0) {
+        await startVerifyScans();
+    } else {
+        openVerifyPrompt();
+    }
+}
+
+// Entry point when clicking "Verify Scans"
+async function startVerifyScans() {
+    const assnPath = processedAssnPath();
 
     if (!assnPath) {
         showMessageModal({
@@ -101,10 +130,12 @@ async function startVerifyScans() {
         verifyFlip180 = false;
         verifyDirtyBaseline = null;
         currentVerifyIndex = 0;
+        await loadVerifyPageLayout();
         
         populateVerifyDropdown();
         showSection('verify-sec');
         renderVerifyPage();
+        if (missingVerifyPagesWithQuestions().length > 0) openVerifyMissingModal(false);
         return true;
 
     } catch (e) {
@@ -145,6 +176,128 @@ function updateVerifyNextFailedBtn() {
     btn.disabled = remaining === 0;
 }
 
+async function loadVerifyPageLayout() {
+    try {
+        const res = await fetch('/api/assn_page_layout');
+        const data = await res.json();
+        verifyPageLayout = res.ok && data.status === 'success' ? (data.layout || {}) : {};
+    } catch (e) {
+        verifyPageLayout = {};
+    }
+}
+
+// The assignment page a remaining scan page will be processed as, once pending corrections apply.
+function verifyPagePlacement(res) {
+    const corr = verifyCorrections[String(res.ppage_indx)];
+    if (corr && !corr.delete && Number.isFinite(corr.assn_id) && Number.isFinite(corr.page)) {
+        return { assnId: corr.assn_id, page: corr.page };
+    }
+    if (res.identified) return { assnId: Number(res.assn_id), page: Number(res.page) };
+    return null;
+}
+
+// Pages that no scan page will be processed as, for every assignment with at least one scanned
+// page (assignments with none were not handed in). As [{ assnId, page, nQuestions }].
+function missingVerifyPages() {
+    const present = new Map();
+    for (const res of verifyScanResults) {
+        const at = verifyPagePlacement(res);
+        if (!at) continue;
+        if (!present.has(at.assnId)) present.set(at.assnId, new Set());
+        present.get(at.assnId).add(at.page);
+    }
+    const missing = [];
+    for (const assnId of [...present.keys()].sort((a, b) => a - b)) {
+        const layout = verifyPageLayout[String(assnId)] || {};
+        for (const page of Object.keys(layout).map(Number).sort((a, b) => a - b)) {
+            if (!present.get(assnId).has(page)) {
+                missing.push({ assnId, page, nQuestions: Number(layout[page]) || 0 });
+            }
+        }
+    }
+    return missing;
+}
+
+function missingVerifyPagesWithQuestions() {
+    return missingVerifyPages().filter(m => m.nQuestions > 0);
+}
+
+// "Assn 12: pages 2 and 4" per line, grouped by assignment.
+function describeMissingPages(missing, withQuestionCounts) {
+    const byAssn = new Map();
+    for (const m of missing) {
+        if (!byAssn.has(m.assnId)) byAssn.set(m.assnId, []);
+        byAssn.get(m.assnId).push(m);
+    }
+    return [...byAssn.entries()].map(([assnId, ms]) => {
+        const pages = ms.map(m => withQuestionCounts
+            ? `${m.page} (${m.nQuestions} question${m.nQuestions === 1 ? '' : 's'})`
+            : String(m.page));
+        return `Assn ${assnId}: page${ms.length === 1 ? '' : 's'} ${formatPageList(pages)}`;
+    });
+}
+
+// Missing pages without questions lose nothing, so they are dropped without asking.
+function omittedBlankPagesNote() {
+    const blank = missingVerifyPages().filter(m => m.nQuestions === 0);
+    if (blank.length === 0) return '';
+    return `\n\nMissing pages without questions were omitted:\n${describeMissingPages(blank, false).join('\n')}`;
+}
+
+function updateVerifyMissingBtn() {
+    const btn = document.getElementById('verify-missing-btn');
+    if (!btn) return;
+    const n = missingVerifyPagesWithQuestions().length;
+    btn.classList.toggle('hidden', n === 0);
+    btn.textContent = `Missing Pages (${n})`;
+}
+
+function closeVerifyMissingModal() {
+    const modal = document.getElementById('verify-missing-modal');
+    if (modal) modal.classList.add('hidden');
+}
+
+// `forFinalize` shows the choice to omit the missing pages and finalize; otherwise it only informs.
+function openVerifyMissingModal(forFinalize) {
+    const modal = document.getElementById('verify-missing-modal');
+    const body = document.getElementById('verify-missing-body');
+    const omitBtn = document.getElementById('verify-omit-btn');
+    const omitWrap = document.getElementById('verify-omit-wrap');
+    if (!modal || !body || !omitBtn || !omitWrap) return;
+    const missing = missingVerifyPagesWithQuestions();
+    const blank = missingVerifyPages().filter(m => m.nQuestions === 0);
+    const unresolved = failedVerifyIndices().length;
+
+    const parts = [];
+    if (missing.length > 0) {
+        parts.push(`<p>These pages have questions but were not found in the scan:</p>`);
+        parts.push(`<ul>${describeMissingPages(missing, true).map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ul>`);
+    } else {
+        parts.push(`<p>No pages with questions are missing.</p>`);
+    }
+    if (unresolved > 0) {
+        parts.push(`<p class="verify-missing-warning">${unresolved} scan page${unresolved === 1 ? ' is' : 's are'} still unidentified or ${unresolved === 1 ? 'has' : 'have'} failed anchors, and may be the missing pages. Use Next Failed to identify, fix, or delete ${unresolved === 1 ? 'it' : 'them'}.</p>`);
+    }
+    if (blank.length > 0) {
+        parts.push(`<p>Missing pages without questions will be omitted automatically: ${escapeHtml(describeMissingPages(blank, false).join('; '))}.</p>`);
+    }
+    if (missing.length > 0) {
+        parts.push(`<p>If you omit the missing pages, their questions are graded by hand with no scan, and the feedback PDFs mark those pages as omitted.</p>`);
+    }
+    body.innerHTML = parts.join('');
+
+    omitWrap.classList.toggle('hidden', !forFinalize);
+    omitBtn.disabled = unresolved > 0;
+    omitWrap.title = unresolved > 0
+        ? 'Identify, fix, or delete the remaining unidentified pages first.'
+        : '';
+    omitBtn.onclick = () => {
+        closeVerifyMissingModal();
+        runFinalizeScans();
+    };
+    modal.classList.remove('hidden');
+}
+
 function nextFailedVerifyPage() {
     const failed = failedVerifyIndices();
     if (failed.length === 0) return;
@@ -157,6 +310,7 @@ function nextFailedVerifyPage() {
 
 function populateVerifyDropdown() {
     updateVerifyNextFailedBtn();
+    updateVerifyMissingBtn();
     const items = verifyScanResults.map(res => ({
         label: `Page ${res.ppage_indx}`,
         isComplete: isVerifyPageComplete(res),
@@ -446,13 +600,21 @@ function saveVerifyCorrection() {
 
 async function finalizeScans() {
     if (!confirmSaveDirtyVerifyPage()) return;
+    if (missingVerifyPagesWithQuestions().length > 0) {
+        openVerifyMissingModal(true);
+        return;
+    }
+    await runFinalizeScans();
+}
 
+async function runFinalizeScans() {
+    const blankPagesNote = omittedBlankPagesNote();
     const pending = Object.keys(verifyCorrections).length;
     if (pending === 0) {
         // No corrections, just go back to main menu or wherever
         showMessageModal({
             title: 'Verification Complete',
-            message: 'No corrections made. Verification complete.',
+            message: 'No corrections made. Verification complete.' + blankPagesNote,
         });
         resetVerifySessionState();
         await clearArchiveContext();
@@ -516,7 +678,7 @@ async function finalizeScans() {
         resetVerifySessionState();
         showMessageModal({
             title: 'Success',
-            message: 'Scans finalized successfully!',
+            message: 'Scans finalized successfully!' + blankPagesNote,
         });
         showSection('main-menu');
     };

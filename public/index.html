@@ -20,6 +20,8 @@
     <script src="prism.js"></script>
     <script src="prism-typst.js"></script>
     <script src="typst-highlight.js"></script>
+    <script src="codemirror.js"></script>
+    <script src="typst-editor.js"></script>
 </head>
 <body>
     <div class="top-chrome">
@@ -148,8 +150,7 @@
         <label>Scans <em>(TIFF, PNG, JPEG, PDF, or a folder of those)</em>:</label><br>
         <div class="proc-input-row">
             <input type="text" id="proc-tiff-path" oninput="syncProcessNameFromTiff(); bustScanImageCache()">
-            <button type="button" onclick="pickFile('proc-tiff-path', ['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.pdf'])">Browse File</button>
-            <button type="button" onclick="pickFolder('proc-tiff-path')">Browse Folder</button>
+            <button type="button" onclick="pickScanSource('proc-tiff-path')">Browse Scans</button>
         </div>
         <br>
         <div class="proc-source-row">
@@ -238,6 +239,7 @@
                     <div class="toolbar-dropdown-col">
                         <div id="verify-page-dropdown" class="status-dropdown"></div>
                         <button id="verify-next-failed-btn" onclick="nextFailedVerifyPage()">Next Failed (None Remaining)</button>
+                        <button id="verify-missing-btn" class="hidden" onclick="openVerifyMissingModal(false)">Missing Pages</button>
                     </div>
                     <button class="toolbar-next" onclick="nextVerifyPage()">Next Page &rarr;</button>
                 </div>
@@ -262,7 +264,7 @@
                     <input type="number" id="verify-assn-id" min="0"><br><br>
                     <label>Page Number:</label><br>
                     <input type="number" id="verify-page-num" min="1"><br><br>
-                    <p style="font-size: 0.9em; color: #555;"><i>For pages that need correction, enter Assn ID and Page Number, then click at least 4 anchor positions on the image (up to 14). Click an existing circle to remove it.</i></p>
+                    <p style="font-size: 0.9em; color: #555;"><i>For pages that need correction, enter Assn ID and Page Number, then click at least 6 anchor positions on the image (up to 14). Click an existing circle to remove it.</i></p>
                     <p>Anchors placed: <strong id="verify-anchor-count">0</strong></p>
                     <button type="button" onclick="resetVerifyAnchors()">Reset Anchors</button>
                     <button type="button" id="verify-flip-btn" onclick="toggleVerifyFlip()">Flip 180°</button>
@@ -388,7 +390,7 @@
     <div id="file-picker-modal" class="hidden modal-overlay">
         <div class="file-picker-card">
             <div class="file-picker-header">
-                <h3>Select File</h3>
+                <h3 id="file-picker-title">Select File</h3>
                 <button type="button" id="file-picker-use-folder" class="hidden" onclick="useCurrentPickerFolder()">Use This Folder</button>
                 <button onclick="closeFilePicker()">Close</button>
             </div>
@@ -434,6 +436,20 @@
             <div class="modal-actions">
                 <button type="button" id="message-modal-ok">OK</button>
                 <button type="button" id="message-modal-cancel" class="hidden">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="verify-missing-modal" class="hidden modal-overlay" role="dialog" aria-modal="true" aria-labelledby="verify-missing-title">
+        <div class="modal-card">
+            <div class="modal-card-header">
+                <h3 id="verify-missing-title">Missing Pages</h3>
+                <button type="button" class="modal-close-btn" onclick="closeVerifyMissingModal()" aria-label="Close">&times;</button>
+            </div>
+            <div id="verify-missing-body" class="verify-missing-body"></div>
+            <div class="modal-actions">
+                <span id="verify-omit-wrap"><button type="button" id="verify-omit-btn" style="font-weight: bold;">Omit Missing Pages</button></span>
+                <button type="button" onclick="closeVerifyMissingModal()">Go Back</button>
             </div>
         </div>
     </div>

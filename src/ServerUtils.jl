@@ -64,15 +64,13 @@ function compile_feedback_bundle(;
         rm(output_dir; recursive=true)
         println("The folder $output_dir already existed, so it was deleted.")
     end
-    counts_file = joinpath(dirname(abspath(annotated_scan_folder)), "assn_page_counts.json")
-    ProcessScans.write_assn_page_counts(annotated_scan_folder)
-    @assert isfile(counts_file) "assn_page_counts.json not found next to annotated scans"
+    scanned_pages_file = ProcessScans.write_assn_scanned_pages(annotated_scan_folder)
     # Typst stdin compile resolves json()/image() paths relative to CWD; absolute paths get
     # mis-joined onto the project root (e.g. /Users/... → <cwd>/Users/...).
     typst_compile_feedback_bundle(;
         grading_data_file=replace(relpath(grading_data_file), "\\" => "/"),
         annotated_scan_folder=replace(relpath(annotated_scan_folder), "\\" => "/"),
-        assn_page_counts_file=replace(relpath(counts_file), "\\" => "/"),
+        assn_scanned_pages_file=replace(relpath(scanned_pages_file), "\\" => "/"),
         output_dir=abspath(output_dir),
     )
     return nothing
@@ -495,6 +493,39 @@ function _build_grading_data_from_archive()::Dict{Int64, Dict{String, Any}}
     return grading_data
 end
 
+# `page => number of questions` for one assignment version in page_elements.json.
+function _layout_page_question_counts(page_elements, assn_id)::Dict{Int64, Int64}
+    pe = isa(page_elements, AbstractDict) ? get(page_elements, string(assn_id), nothing) : nothing
+    isa(pe, AbstractDict) || return Dict{Int64, Int64}()
+    counts = Dict{Int64, Int64}()
+    for (page, elems) in pe
+        p = tryparse(Int64, string(page))
+        p === nothing && continue
+        counts[p] = isa(elems, AbstractDict) ? length(get(elems, "q_heights", [])) : 0
+    end
+    return counts
+end
+
+# Pages of each scanned assignment that no scan page was identified as, from scan_results.json.
+# Assignments with no identified page at all were not handed in, so they are not listed.
+function _missing_layout_pages(scan_results, page_elements)::Vector{NamedTuple}
+    present = Dict{Int64, Set{Int64}}()
+    for r in scan_results
+        isa(r, AbstractDict) && get(r, "identified", false) === true || continue
+        haskey(r, "assn_id") && haskey(r, "page") || continue
+        push!(get!(() -> Set{Int64}(), present, Int64(r["assn_id"])), Int64(r["page"]))
+    end
+    out = NamedTuple[]
+    for assn_id in sort!(collect(keys(present)))
+        layout = _layout_page_question_counts(page_elements, assn_id)
+        for page in sort!(collect(keys(layout)))
+            page in present[assn_id] && continue
+            push!(out, (; assn_id, page, n_questions=layout[page]))
+        end
+    end
+    return out
+end
+
 function _pad_processed_questions_for_missing_pages(processed_questions, assn_id_int::Int64, page_elements)::Vector
     isa(processed_questions, AbstractVector) || return processed_questions
     pe = get(page_elements, string(assn_id_int), nothing)
@@ -507,15 +538,19 @@ function _pad_processed_questions_for_missing_pages(processed_questions, assn_id
     out = Any[]
     for page in sort!(parse.(Int64, collect(keys(pe))))
         page_elems = get(pe, string(page), Dict())
-        n_expected = length(get(page_elems, "q_heights", []))
+        q_heights = get(page_elems, "q_heights", [])
         have = get(by_page, page, nothing)
         if have === nothing || isempty(have)
-            for _ in 1:n_expected
-                push!(out, Dict{String, Any}("page" => page))
-            end
-        else
-            append!(out, have)
+            have = Any[Dict{String, Any}("page" => page) for _ in q_heights]
         end
+        # Questions on missing or unscanned pages have no scanned position, so grading and the
+        # feedback PDFs fall back to where the question was printed.
+        for (k, q) in enumerate(have)
+            if isa(q, AbstractDict) && !haskey(q, "q_height") && k <= length(q_heights)
+                q["layout_q_frac"] = Float64(q_heights[k][2]) / ProcessScans.pdf_height
+            end
+        end
+        append!(out, have)
     end
     return out
 end

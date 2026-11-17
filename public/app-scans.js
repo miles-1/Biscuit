@@ -6,13 +6,51 @@
 // line can be re-placed when the image rescales (e.g. on window resize), since its `top` is in px.
 let gradeQLineTarget = null;
 
-// Recompute the grade question line's vertical position from the (possibly resized) target image.
+// Vertical offset of a question within its page element (a scan image or a missing-page
+// placeholder). Scanned questions carry `qHeight` in the image's pixels; questions on missing or
+// unscanned pages only have `qFrac`, where the question was printed as a fraction of the page
+// height. Null while an image has not loaded yet.
+function questionOffsetInPage({ pageEl, qHeight, qFrac }) {
+    const isScan = pageEl instanceof HTMLImageElement;
+    if (isScan && !pageEl.naturalHeight) return null;
+    if (isScan && Number.isFinite(qHeight)) return qHeight * (pageEl.clientHeight / pageEl.naturalHeight);
+    return (Number.isFinite(qFrac) ? qFrac : 0) * pageEl.clientHeight;
+}
+
+// Recompute the grade question line's vertical position from the (possibly resized) target page.
 function repositionGradeQLine() {
     if (!gradeQLineTarget) return;
-    const { item, img, qHeight } = gradeQLineTarget;
-    if (!item.isConnected || !img.naturalHeight) return;
-    const scale = img.clientHeight / img.naturalHeight;
-    gradeQLine.style.top = `${item.offsetTop + qHeight * scale - Q_LINE_OFFSET_PX}px`;
+    const { item } = gradeQLineTarget;
+    const offset = questionOffsetInPage(gradeQLineTarget);
+    if (!item.isConnected || offset === null) return;
+    gradeQLine.style.top = `${item.offsetTop + offset - Q_LINE_OFFSET_PX}px`;
+}
+
+// Same intrinsic size and 612x792 aspect as a letter page scanned at 200 dpi, so it scales with the
+// pane exactly like the scanned pages around it and scrolling lines up.
+function missingPagePlaceholder(page) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.classList.add('annotated-page', 'missing-page');
+    svg.setAttribute('viewBox', '0 0 612 792');
+    svg.setAttribute('width', '1700');
+    svg.setAttribute('height', '2200');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `Missing page scan (page ${page})`);
+    const rect = document.createElementNS(ns, 'rect');
+    for (const [k, v] of Object.entries({ x: 4, y: 4, width: 604, height: 784, rx: 6 })) rect.setAttribute(k, v);
+    svg.appendChild(rect);
+    const lines = [['Missing Page Scan', 'missing-page-title', 384], [`Page ${page}`, 'missing-page-num', 412]];
+    for (const [text, cls, y] of lines) {
+        const t = document.createElementNS(ns, 'text');
+        t.classList.add(cls);
+        t.setAttribute('x', '306');
+        t.setAttribute('y', String(y));
+        t.setAttribute('text-anchor', 'middle');
+        t.textContent = text;
+        svg.appendChild(t);
+    }
+    return svg;
 }
 
 window.addEventListener('resize', repositionGradeQLine);
@@ -36,8 +74,9 @@ function proximityPageOrder(targetPage, numPages) {
 
 // Display an assn's scan. `targetPage` (1-indexed) and `qHeight` (pixel offset within that page, in
 // the page's original resolution) position the question line and initial scroll; for the assign
-// step these are 1 and 0 and no question line is drawn.
-async function setAssnScan(assnId, targetPage, qHeight, isAssignName) {
+// step these are 1 and 0 and no question line is drawn. Questions without a scanned position pass
+// `qFrac` instead (see questionOffsetInPage). Pages missing from the scan get a placeholder.
+async function setAssnScan(assnId, targetPage, qHeight, isAssignName, qFrac) {
     const loadingEl = isAssignName ? assignLoading : gradeLoading;
     const pageWrap = isAssignName ? assignPageWrap : gradePageWrap;
     const leftPane = isAssignName ? assignLeftPane : gradeLeftPane;
@@ -57,13 +96,16 @@ async function setAssnScan(assnId, targetPage, qHeight, isAssignName) {
     };
 
     let numPages;
+    let missingPages;
     try {
         const res = await fetch(`/api/annotated_page_count/${assnId}`);
         if (!res.ok) {
             const msg = await res.text();
             throw new Error(msg || `Failed to load scan for assn ${assnId} (${res.status})`);
         }
-        numPages = (await res.json()).num_pages || 0;
+        const data = await res.json();
+        numPages = data.num_pages || 0;
+        missingPages = new Set((data.missing_pages || []).map(Number));
     } catch (e) {
         if (myToken === scanRenderToken) revealWrap();
         throw e;
@@ -72,26 +114,33 @@ async function setAssnScan(assnId, targetPage, qHeight, isAssignName) {
     if (numPages === 0) { revealWrap(); return; }
 
     // Create one element per page in natural top-to-bottom order so the stack reads correctly.
-    const pageImgs = {};
+    const pageEls = {};
     for (let p = 1; p <= numPages; p++) {
         const item = document.createElement('div');
         item.classList.add('page-item');
         item.dataset.page = String(p);
-        const img = document.createElement('img');
-        img.classList.add('annotated-page');
-        item.appendChild(img);
+        let pageEl;
+        if (missingPages.has(p)) {
+            pageEl = missingPagePlaceholder(p);
+        } else {
+            pageEl = document.createElement('img');
+            pageEl.classList.add('annotated-page');
+        }
+        item.appendChild(pageEl);
         pageWrap.appendChild(item);
-        pageImgs[p] = { item, img };
+        pageEls[p] = { item, pageEl };
     }
 
     const positionTarget = () => {
         if (myToken !== scanRenderToken) return;
-        const target = pageImgs[targetPage];
-        if (!target || !target.img.naturalHeight) return;
-        const scale = target.img.clientHeight / target.img.naturalHeight;
-        const yInWrap = target.item.offsetTop + qHeight * scale;
+        const target = pageEls[targetPage];
+        if (!target) return;
+        const lineTarget = { item: target.item, pageEl: target.pageEl, qHeight, qFrac };
+        const offset = questionOffsetInPage(lineTarget);
+        if (offset === null) return;
+        const yInWrap = target.item.offsetTop + offset;
         if (qLine) {
-            gradeQLineTarget = { item: target.item, img: target.img, qHeight };
+            gradeQLineTarget = lineTarget;
             qLine.style.top = `${yInWrap - Q_LINE_OFFSET_PX}px`;
             qLine.classList.remove('hidden');
         }
@@ -120,9 +169,11 @@ async function setAssnScan(assnId, targetPage, qHeight, isAssignName) {
         placeWhenStable();
     };
 
-    // Kick off the requests in proximity order so the target page is fetched first.
+    // Kick off the requests in proximity order so the target page is fetched first. Placeholders
+    // have their size up front, so they are settled straight away.
     for (const p of proximityPageOrder(targetPage, numPages)) {
-        const { img } = pageImgs[p];
+        const { pageEl: img } = pageEls[p];
+        if (missingPages.has(p)) { settle(p); continue; }
         img.onload = () => settle(p);
         // Treat an error as "settled" too, so a missing page above the target can't stall placement.
         img.onerror = () => settle(p);

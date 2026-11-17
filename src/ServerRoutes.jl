@@ -255,6 +255,38 @@ end
     return Dict("status" => "success", "current_dir" => req_dir, "entries" => entries)
 end
 
+# How many pages of a freshly processed .assn Verify Scans would flag, read without unpacking the
+# scans, so the UI can open Verify Scans straight away when something needs fixing.
+@post "/api/scan_review_count" function(req::HTTP.Request)
+    data = Oxygen.json(req)
+    assn_file = get(data, "assn_file", "")
+    if !isa(assn_file, AbstractString) || !endswith(lowercase(assn_file), ".assn") || !isfile(assn_file)
+        return Dict("status" => "error", "message" => "Could not find .assn archive at: $assn_file")
+    end
+    try
+        return mktempdir() do dir
+            dest = extract_archive_entry(assn_file, "annotated/scan_results.json", joinpath(dir, "scan_results.json"))
+            dest === nothing && return Dict("status" => "error", "message" => "No scan results in $assn_file")
+            results = json_parsefile(dest)
+            # Same rule as isVerifyPageComplete in app-verify.js (with no corrections yet).
+            needs_review = count(results) do r
+                get(r, "identified", false) !== true || get(r, "anchors_ok", true) === false
+            end
+            elements_dest = extract_archive_entry(assn_file, "page_elements.json", joinpath(dir, "page_elements.json"))
+            page_elements = elements_dest === nothing ? Dict() : json_parsefile(elements_dest)
+            missing_with_questions = count(m -> m.n_questions > 0, _missing_layout_pages(results, page_elements))
+            Dict(
+                "status" => "success",
+                "needs_review" => needs_review + missing_with_questions,
+                "missing_pages" => missing_with_questions,
+                "total" => length(results),
+            )
+        end
+    catch e
+        return Dict("status" => "error", "message" => sprint(showerror, e))
+    end
+end
+
 @post "/api/upload_grade_context" function(req::HTTP.Request)
     data = Oxygen.json(req)
     assn_file = get(data, "assn_file", "")
@@ -391,8 +423,9 @@ end
     ], read(page_file))
 end
 
-# Annotated scans are stored as one PNG per page (e.g. annotated/assn_<id>/0001.png). The client
-# renders each page as its own image, so it first asks how many pages an assn has, then requests them
+# Annotated scans are stored as one PNG per page, named by page number (e.g.
+# annotated/assn_<id>/0002.png). The client renders each page as its own image, so it first asks
+# how many pages an assn has and which are missing from the scan, then requests the rest
 # individually via the endpoint below.
 @get "/api/annotated_page_count/{assn_id}" function(req::HTTP.Request, assn_id::String)
     temp_dir = STATE["temp_archive_dir"]
@@ -402,12 +435,36 @@ end
     if !isdir(temp_dir)
         return HTTP.Response(404, "Temporary archive directory not found.")
     end
+    if !occursin(r"^\d+$", assn_id)
+        return HTTP.Response(400, "Invalid assn id: $assn_id")
+    end
     test_dir = joinpath(temp_dir, "annotated", "assn_$assn_id")
     if !isdir(test_dir)
         return HTTP.Response(404, "Annotated scan not found for assn $assn_id")
     end
-    num_pages = count(name -> endswith(lowercase(name), ".png"), readdir(test_dir))
-    return Dict("num_pages" => num_pages)
+    scanned = ProcessScans.annotated_scanned_pages(test_dir)
+    layout = _layout_page_question_counts(_read_file_from_temp("page_elements.json"; give_default=true), assn_id)
+    num_pages = max(isempty(scanned) ? 0 : maximum(scanned), isempty(layout) ? 0 : maximum(keys(layout)))
+    missing_pages = setdiff(1:num_pages, scanned)
+    return Dict("num_pages" => num_pages, "missing_pages" => missing_pages)
+end
+
+# Pages and question counts of every assignment version, so Verify Scans can tell which pages
+# will be missing once its pending corrections are applied.
+@get "/api/assn_page_layout" function(req::HTTP.Request)
+    if isnothing(STATE["temp_archive_dir"])
+        return Dict("status" => "error", "message" => "No archive loaded")
+    end
+    try
+        page_elements = _read_file_from_temp("page_elements.json"; give_default=true)
+        layout = Dict(
+            assn_id => Dict(string(p) => n for (p, n) in _layout_page_question_counts(page_elements, assn_id))
+            for assn_id in keys(page_elements)
+        )
+        return Dict("status" => "success", "layout" => layout)
+    catch e
+        return Dict("status" => "error", "message" => "Could not read the page layout: $e")
+    end
 end
 
 @get "/api/annotated_page_png/{assn_id}/{page}" function(req::HTTP.Request, assn_id::String, page::String)

@@ -293,7 +293,8 @@ document.addEventListener('keydown', function(e) {
     const fields = getActiveTabCycleFields();
     if (!fields || fields.length === 0) return;
     e.preventDefault();
-    const active = document.activeElement;
+    const active = (typeof activeTypstEditorField === 'function' && activeTypstEditorField())
+        || document.activeElement;
     let idx = fields.indexOf(active);
     if (idx < 0) idx = e.shiftKey ? 0 : -1;
     const next = e.shiftKey

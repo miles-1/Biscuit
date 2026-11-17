@@ -166,15 +166,24 @@ async function nextGradeAssn() {
     }
 }
 
+// Questions on missing or unscanned pages have no detected answer. Treat it as unreadable so the
+// grader has to pick one, rather than it scoring as unanswered.
+function detectedAnswer(currentItem, qType, numOptions) {
+    if (currentItem.answer !== undefined) return currentItem.answer;
+    return qType === 'true_false' ? Array(numOptions).fill("unknown") : "unknown";
+}
+
 // Effective answer for a multiple-choice item: a manual override (if present) replaces detection.
 function multipleChoiceEffective(currentItem) {
-    return currentItem.manual_answer !== undefined ? currentItem.manual_answer : currentItem.answer;
+    return currentItem.manual_answer !== undefined
+        ? currentItem.manual_answer
+        : detectedAnswer(currentItem, 'multiple_choice');
 }
 
 // Effective per-statement answers for a true/false item: non-null manual overrides replace
 // detection; null entries fall back to whatever was detected for that statement.
-function trueFalseEffective(currentItem) {
-    const detected = currentItem.answer;
+function trueFalseEffective(currentItem, numOptions) {
+    const detected = detectedAnswer(currentItem, 'true_false', numOptions);
     const manual = Array.isArray(currentItem.manual_answer) ? currentItem.manual_answer : null;
     return detected.map((d, k) => (manual && manual[k] != null) ? manual[k] : d);
 }
@@ -250,7 +259,7 @@ function syncMasterAnswer(item, qType, numOptions) {
         return;
     }
     if (qType === 'true_false') {
-        const eff = trueFalseEffective(item);
+        const eff = trueFalseEffective(item, numOptions);
         const selected = Array(numOptions).fill('unanswered');
         for (let k = 0; k < numOptions; k++) selected[perm[k]] = eff[k];
         item.master_answer = selected;
@@ -550,9 +559,9 @@ function renderBubbleLegend(bubbleContainer) {
 // marks that statement unanswered; otherwise it overrides to the clicked value. The stored
 // manual_answer holds null wherever the effective value matches detection, and the whole
 // override is removed once nothing differs from detection.
-function setTrueFalseStatement(currentItem, k, value) {
-    const detected = currentItem.answer;
-    const effective = trueFalseEffective(currentItem);
+function setTrueFalseStatement(currentItem, k, value, numOptions) {
+    const detected = detectedAnswer(currentItem, 'true_false', numOptions);
+    const effective = trueFalseEffective(currentItem, numOptions);
     effective[k] = (effective[k] === value) ? "unanswered" : value;
     const manual = effective.map((v, i) => (v === detected[i] ? null : v));
     if (manual.every(v => v === null)) {
@@ -565,7 +574,7 @@ function setTrueFalseStatement(currentItem, k, value) {
 // Set a multiple-choice override. Re-clicking the current selection marks unanswered; selecting
 // the detected value clears the override so only detection is stored.
 function setMultipleChoiceAnswer(currentItem, k) {
-    const detected = currentItem.answer;
+    const detected = detectedAnswer(currentItem, 'multiple_choice');
     const effective = multipleChoiceEffective(currentItem);
     if (effective === k) {
         if (detected === "unanswered") {
@@ -584,10 +593,10 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
     const correctAnswer = currentItem?.correct_answer;
     const showKey = correctAnswer !== undefined && correctAnswer !== null;
     const points = (pts == null || pts === "") ? 0 : Number(pts);
-    const detected = currentItem.answer;
+    const detected = detectedAnswer(currentItem, qType, numOptions);
     const effective = qType === 'multiple_choice'
         ? multipleChoiceEffective(currentItem)
-        : trueFalseEffective(currentItem);
+        : trueFalseEffective(currentItem, numOptions);
     const resolvedScore = qType === 'multiple_choice'
         ? gradeMultipleChoice(effective, correctAnswer, points)
         : gradeTrueFalse(effective, correctAnswer, points);
@@ -648,11 +657,11 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
             const tCircle = makeBubble(showKey && correctAnswer.includes(k), detectionUnknown, detected[k] === true, effective[k] === true);
             const fCircle = makeBubble(showKey && !correctAnswer.includes(k), detectionUnknown, detected[k] === false, effective[k] === false);
             tCircle.onclick = () => {
-                setTrueFalseStatement(currentItem, k, true);
+                setTrueFalseStatement(currentItem, k, true, numOptions);
                 renderBubbles(optContainer, qType, currentItem, pts, numOptions);
             };
             fCircle.onclick = () => {
-                setTrueFalseStatement(currentItem, k, false);
+                setTrueFalseStatement(currentItem, k, false, numOptions);
                 renderBubbles(optContainer, qType, currentItem, pts, numOptions);
             };
             row.appendChild(tCircle);
@@ -771,6 +780,7 @@ function openFeedbackTemplateModal(initialText = null) {
         if (title) title.textContent = isEdit ? 'Edit Feedback Template' : 'New Feedback Template';
         saveBtn.textContent = isEdit ? 'Save Changes' : 'Save Template';
         textarea.value = isEdit ? initialText : '';
+        if (typeof wrapTypstMarkupField === 'function') wrapTypstMarkupField(textarea);
         if (!textarea._typstCheck) {
             textarea._typstCheck = attachTypstMarkupCheck(textarea, {
                 transform: (t) => t.split('{{name}}').join('Name'),
@@ -998,7 +1008,7 @@ async function renderGradeStep() {
         const answerBlock = renderTypedCorrectAnswer(currentAssnIdForQ, questionIds[currentQIndex], currentItem);
         if (answerBlock) infoEl.appendChild(answerBlock);
     }
-    setAssnScan(currentAssnIdForQ, currentItem.page, currentItem.q_height, false).catch(err => {
+    setAssnScan(currentAssnIdForQ, currentItem.page, currentItem.q_height, false, currentItem.layout_q_frac).catch(err => {
         console.error(err);
         showMessageModal({
             title: 'Error',

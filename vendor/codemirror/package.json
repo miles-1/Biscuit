@@ -1,0 +1,19 @@
+{
+  "name": "biscuit-codemirror",
+  "private": true,
+  "description": "Builds public/codemirror.js, the CodeMirror 6 bundle behind the Typst editors.",
+  "scripts": {
+    "build": "esbuild entry.mjs --bundle --minify --format=iife --global-name=CM --target=es2020 --legal-comments=eof --outfile=../../public/codemirror.js"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.1",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/search": "6.7.2",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.43.15"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
