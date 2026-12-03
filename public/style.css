@@ -1481,13 +1481,24 @@ hr { border: none; border-top: 1px solid var(--border); }
     color: var(--menu-btn-num);
 }
 
-/* Global vars take the bottom half of the preview pane while open. */
+/* Global vars take the bottom half of the preview pane while open, until the divider is dragged. */
+.builder-gv-resizer {
+    flex: 0 0 8px;
+    width: 100%;
+    background: var(--border);
+    cursor: row-resize;
+    touch-action: none;
+}
+.builder-gv-resizer:hover,
+.builder-gv-resizer.is-dragging { background: rgba(14, 165, 233, 0.6); }
 .builder-global-vars-panel {
     flex: 1 1 50%;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
     min-height: 0;
     overflow-y: auto;
     padding: 12px 14px;
-    border-top: 2px solid var(--border);
     background: var(--bg-elevated);
     box-sizing: border-box;
 }
@@ -1495,6 +1506,9 @@ hr { border: none; border-top: 1px solid var(--border); }
     flex: 1 1 50%;
     min-height: 0;
 }
+/* The code field grows with the panel. */
+.builder-global-vars-panel > * { flex-shrink: 0; }
+.builder-global-vars-panel > .typst-highlight-wrap { flex-grow: 1; }
 .builder-gv-header {
     display: flex;
     justify-content: space-between;

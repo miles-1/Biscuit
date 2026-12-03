@@ -285,7 +285,7 @@ async function goHome() {
     if (current === 'main-menu') return;
 
     const tmpOpen = !!archiveSessionOpen || current === 'grading-ui' || current === 'verify-sec';
-    if (tmpOpen || current === 'builder-sec') {
+    if (tmpOpen || (current === 'builder-sec' && builderHasUnsavedChanges())) {
         const ok = await showConfirmModal({
             title: 'Leave without saving?',
             message: 'Go home without saving?',

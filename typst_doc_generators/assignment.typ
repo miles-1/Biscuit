@@ -10,24 +10,34 @@
 #let apply(val_or_array, func) = if type(val_or_array) == array {val_or_array.map(func)} else {func(val_or_array)}
 #let linspace(start, end, count) = range(count).map(i => {start + i * (end - start) / (count - 1)})
 #let lpad(body, length, char: "0") = {let string = str(body); while string.len() < length {string = char + string}; return string}
-#let eval_mkup(string, scope:(:), type:none) = {
-  if type == "fill_blank" {scope.insert("BLANK", BLANK)}
-  if type == "essay" {scope.insert("TRAINING_DATA_NAME_BOXES", TRAINING_DATA_NAME_BOXES)}
-  eval(string, mode:"markup", scope:scope)
+// `scope` is a function returning the variables (see `build_var_scope`). Typst hashes the arguments of
+// every call, which is slow for a dictionary holding whole packages but cached for a function. For the
+// same reason, `eval` only gets the variables whose names appear in the text. That also lets Typst reuse
+// the result in every version where those variables are the same.
+#let eval_mkup(string, scope:() => (:), type:none) = {
+  let all_vars = scope()
+  let used_vars = (:)
+  for name in all_vars.keys() {
+    if string.contains(name) {used_vars.insert(name, all_vars.at(name))}
+  }
+  if type == "fill_blank" {used_vars.insert("BLANK", BLANK)}
+  if type == "essay" {used_vars.insert("TRAINING_DATA_NAME_BOXES", TRAINING_DATA_NAME_BOXES)}
+  eval(string, mode:"markup", scope:used_vars)
 }
 // Everything a version's markup can reference: its sampled random vars, plus the dictionary that
-// the general vars code returns (that code sees the random vars too).
+// the general vars code returns (that code sees the random vars too). Returned as a function, for `eval_mkup`.
 #let build_var_scope(global_vars, random_values) = {
   let scope = if type(random_values) == dictionary {random_values} else {(:)}
-  if type(global_vars) != str or global_vars.trim() == "" {return scope}
+  if type(global_vars) != str or global_vars.trim() == "" {return () => scope}
   let general = eval(global_vars, scope:scope)
   // `(` and `)` around nothing but comments is an empty array, not an empty dictionary.
-  if general == () {return scope}
+  if general == () {return () => scope}
   assert(type(general) == dictionary, message:"global vars must evaluate to a dictionary, e.g. `(a: 1234)`, but got " + repr(type(general)))
   for k in general.keys() {
     assert(k not in scope, message:"global var `" + k + "` has the same name as a random var")
   }
-  scope + general
+  let all_vars = scope + general
+  () => all_vars
 }
 #let random_values_box(random_vars, random_values) = {
   if type(random_vars) != array or random_vars.len() == 0 or type(random_values) != dictionary {return}
@@ -193,7 +203,7 @@
 )
 
 // traversing json
-#let get_single_selected_question(m_q, s_q, id:"", scope:(:)) = {
+#let get_single_selected_question(m_q, s_q, id:"", scope:() => (:)) = {
   let option_permutation = s_q.at("option_permutation", default:none)
   let (type, options, correct_answer) = get_all(m_q, "type", "options", "correct_answer")
   m_q.body = eval_mkup(m_q.body, scope:scope, type:type)
@@ -209,7 +219,7 @@
   m_q.insert("id", id)
   return (m_q,)
 }
-#let get_selected_questions(m_dict, s_dict, is_top_level:true, scope:(:), id:"") = {
+#let get_selected_questions(m_dict, s_dict, is_top_level:true, scope:() => (:), id:"") = {
   let m_qs = m_dict.at("questions", default:none)
   let s_qs = s_dict.at("questions", default:none)
   let has_sections = is_top_level and "section_title" in m_qs.first()
@@ -290,8 +300,6 @@
           }
         )
         pad(right:270pt, std.title(eval_mkup(scope:scope, title)))
-        if intro_content != none {eval_mkup(scope:scope, intro_content)}
-        if is_key {random_values_box(random_vars, random_values)}
         place(top+right, dy:-30pt, dx:10pt, [
           #box(text(16pt, baseline:-15pt, strong[Name: ]))
           #box(width:200pt, height:55pt, {
@@ -301,6 +309,8 @@
             place(bottom+left, dy:-13pt, line(length: 100%))
           })
         ])
+        if intro_content != none {eval_mkup(scope:scope, intro_content)}
+        if is_key {random_values_box(random_vars, random_values)}
         let qs = get_selected_questions(master, v, scope:scope)
         for q in qs {
           if type(q) == dictionary and "section_title" in q {

@@ -111,6 +111,13 @@ const typstEditorTheme = () => CM.EditorView.theme({
     ".cm-selectionMatch": { background: "rgba(250, 204, 21, 0.3)" },
     "&.cm-focused .cm-matchingBracket": { background: "rgba(14, 165, 233, 0.25)", outline: "1px solid rgba(14, 165, 233, 0.6)" },
     "&.cm-focused .cm-nonmatchingBracket": { background: "rgba(220, 38, 38, 0.25)" },
+    "&.cm-tooltip, .cm-tooltip": {
+        background: "var(--bg-elevated)",
+        color: "var(--text)",
+        border: "1px solid var(--border)",
+    },
+    ".cm-tooltip-autocomplete > ul > li[aria-selected]": { background: "rgba(14, 165, 233, 0.35)", color: "var(--text)" },
+    ".cm-completionDetail": { color: "var(--text-muted)", fontStyle: "normal" },
     ".cm-placeholder": { color: "var(--muted, #888)" },
     ".cm-panels": { background: "var(--bg-muted)", color: "var(--text)" },
     ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--border)" },
@@ -124,6 +131,25 @@ const typstEditorTheme = () => CM.EditorView.theme({
     "&.is-input .cm-content": { padding: "4px 8px" },
 });
 
+// Tab indents at the cursor, or indents every selected line.
+function insertIndent(view) {
+    const { state } = view;
+    if (state.selection.ranges.some((r) => !r.empty)) return CM.indentMore(view);
+    view.dispatch(state.replaceSelection(state.facet(CM.indentUnit)), { scrollIntoView: true, userEvent: "input" });
+    return true;
+}
+
+// Only in the Assignment Builder: name suggestions, which Enter or Tab accepts. Otherwise Tab indents
+// instead of moving to the next field.
+function typstEditorBuilderExtras(field) {
+    if (!field.closest("#builder-sec")) return [];
+    return [
+        CM.autocompletion({ override: [typstCompletionSource(field, builderCompletionVars)], icons: false }),
+        CM.Prec.highest(CM.keymap.of([{ key: "Tab", run: (view) => CM.acceptCompletion(view) || insertIndent(view), shift: CM.indentLess }])),
+        CM.tooltips({ parent: document.body }), // the editor's own box would clip the list
+    ];
+}
+
 const typstEditorSearchKeys = new Set(["Mod-f", "F3", "Mod-g", "Mod-Alt-g", "Escape"]);
 
 function typstEditorExtensions(field, multiline, onChange) {
@@ -136,6 +162,7 @@ function typstEditorExtensions(field, multiline, onChange) {
         // VS Code: Alt+click adds a cursor, Shift+Alt+drag selects a column.
         CM.EditorView.clickAddsSelectionRange.of((e) => e.altKey && !e.shiftKey),
         CM.rectangularSelection({ eventFilter: (e) => e.altKey && e.shiftKey }),
+        typstEditorBuilderExtras(field), // before the single-line keys, which also bind Enter
         CM.closeBrackets(),
         CM.bracketMatching(),
         CM.highlightSelectionMatches(),

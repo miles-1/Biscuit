@@ -1515,9 +1515,9 @@ end
 
     try
         mkpath(dirname(target_path))
-        open(target_path, "w") do f
-            json_print(f, master_data, 2)
-        end
+        # Build the text first: opening the file empties it, so a failure here must come before that.
+        json_text = sprint(json_print, master_data, 2)
+        write(target_path, json_text)
         return Dict("status" => "success", "path" => target_path, "display_path" => raw_path)
     catch e
         return Dict("status" => "error", "message" => "Failed to write file: $(sprint(showerror, e))")

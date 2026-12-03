@@ -1,5 +1,6 @@
 google_drive_client.json
 build/
+example/
 *.dylib
 *.so
 *.dll

@@ -5,6 +5,7 @@ const RANDOM_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
 let builderState = {
     filePath: '',
+    savedJson: null, // what Ctrl/Cmd+S last wrote, to tell whether anything changed since
     master: {
         assn_type: 'quiz',
         title: 'New Assignment',
@@ -135,6 +136,7 @@ function resetBuilderState(path = '') {
     };
     builderState = {
         filePath: path,
+        savedJson: null,
         master: {
             assn_type: 'quiz',
             title: 'New Assignment',
@@ -187,6 +189,7 @@ function loadMasterDataIntoState(data, path = '') {
     };
 
     builderState.filePath = path;
+    builderState.savedJson = null;
     builderState.previewId = null;
     builderState.previewPages = [];
     builderState.previewLoading = false;
@@ -627,8 +630,37 @@ function syncGlobalVarsPanel() {
     const panel = document.getElementById('builder-global-vars-panel');
     if (!panel) return;
     panel.classList.toggle('hidden', !builderToggles.globalVars);
+    document.getElementById('builder-gv-resizer').classList.toggle('hidden', !builderToggles.globalVars);
     if (builderToggles.globalVars && !globalVarsPanelRendered) renderGlobalVarsPanel();
 }
+
+// Drag the divider above the panel to resize it against the preview.
+function initGlobalVarsResizer() {
+    const resizer = document.getElementById('builder-gv-resizer');
+    const panel = document.getElementById('builder-global-vars-panel');
+    const preview = document.getElementById('builder-preview-content');
+    if (!resizer || !panel || !preview) return;
+    const MIN_HEIGHT = 80;
+    resizer.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault(); // keeps focus in the field being edited
+        resizer.setPointerCapture(e.pointerId);
+        resizer.classList.add('is-dragging');
+        const startY = e.clientY;
+        const startHeight = panel.offsetHeight;
+        const maxHeight = startHeight + preview.offsetHeight - MIN_HEIGHT;
+        const onMove = (ev) => {
+            const height = Math.max(MIN_HEIGHT, Math.min(maxHeight, startHeight + startY - ev.clientY));
+            panel.style.flex = `0 0 ${(100 * height) / panel.parentElement.clientHeight}%`;
+        };
+        resizer.addEventListener('pointermove', onMove);
+        resizer.addEventListener('lostpointercapture', () => {
+            resizer.removeEventListener('pointermove', onMove);
+            resizer.classList.remove('is-dragging');
+        }, { once: true });
+    });
+}
+initGlobalVarsResizer();
 
 function renderRandomVarRowHtml(v, i) {
     const nameOk = !v.name || RANDOM_VAR_NAME_RE.test(v.name.trim());
@@ -684,6 +716,47 @@ function renderGlobalVarsPanel() {
     `;
     globalVarsPanelRendered = true;
     if (typeof enhanceTypstMarkupFields === 'function') enhanceTypstMarkupFields(panel);
+}
+
+// --- Variable names suggested while typing (see typst-complete.js) ---
+
+// Keys of the dictionary that the general vars code ends in.
+function generalVarKeys(code) {
+    const text = code.replace(/"(?:[^"\\]|\\[\s\S])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? '""' : ' ')).trim();
+    let depth = 0;
+    let keys = [];
+    for (let i = 0; i < text.length; i++) {
+        if ('([{'.includes(text[i])) {
+            if (depth++ === 0) keys = [];
+        } else if (')]}'.includes(text[i])) {
+            depth--;
+        }
+        if (depth !== 1 || !'(,'.includes(text[i])) continue;
+        const key = /^\s*([A-Za-z_][\w-]*)\s*:/.exec(text.slice(i + 1, i + 200));
+        if (key) keys.push(key[1]);
+    }
+    return keys;
+}
+
+// Names defined by `let` or `import` in the general vars code, for use within that code.
+function generalVarLocals(code) {
+    const names = [];
+    for (const m of code.matchAll(/\blet\s+(?:\(([^()]*)\)|([A-Za-z_][\w-]*))|\bimport\s+"[^"]*"\s*:([^\n;]*)/g)) {
+        names.push(...((m[1] || m[2] || m[3] || '').match(/[A-Za-z_][\w-]*/g) || []));
+    }
+    return names;
+}
+
+function builderCompletionVars(field) {
+    const m = builderState.master;
+    const code = m.global_vars || '';
+    const isGeneralVarsCode = field.id === 'builder-global-vars';
+    const asOptions = (names, detail) => names.filter(Boolean).map((label) => ({ label, detail }));
+    return [
+        ...asOptions((field.dataset.extraNames || '').split(' '), 'Biscuit'),
+        ...asOptions((m.random_vars || []).map((v) => (v.name || '').trim()), 'random var'),
+        ...asOptions(isGeneralVarsCode ? generalVarLocals(code) : generalVarKeys(code), 'global var'),
+    ];
 }
 
 function addRandomVar(type) {
@@ -942,7 +1015,7 @@ function renderQuestionCardHtml(q, qIdx, isInsideBank, sIdx, bIdx) {
 
             <div class="builder-field-block" style="margin-top: 10px;">
                 <label>Question Body <em>(Typst markup)</em></label>
-                <textarea class="builder-textarea" rows="2" placeholder="${q.type === 'fill_blank' ? 'e.g. Mitochondria is the #BLANK of the cell.' : 'Enter question text...'}" oninput="updateQuestionBody(${sIdx}, ${bIdx}, ${qIdx}, this.value)">${escapeHtml(q.body || '')}</textarea>
+                <textarea class="builder-textarea" rows="2" data-extra-names="${{ fill_blank: 'BLANK', essay: 'TRAINING_DATA_NAME_BOXES' }[q.type] || ''}" placeholder="${q.type === 'fill_blank' ? 'e.g. Mitochondria is the #BLANK of the cell.' : 'Enter question text...'}" oninput="updateQuestionBody(${sIdx}, ${bIdx}, ${qIdx}, this.value)">${escapeHtml(q.body || '')}</textarea>
             </div>
 
             ${renderQuestionTypeSpecificHtml(q, qIdx, isInsideBank, sIdx, bIdx)}
@@ -1627,8 +1700,15 @@ async function requestQuestionPreview() {
         if (seq === builderQuestionPreviewSeq) {
             builderState.questionPreviewUpdating = false;
             renderPreviewPane();
+            if (builderState.questionPreviewError) scrollPreviewToTop();
         }
     }
+}
+
+// Errors render above the old preview, so they can be out of view.
+function scrollPreviewToTop() {
+    const container = document.getElementById('builder-preview-content');
+    if (container) container.scrollTop = 0;
 }
 
 function previewModeLabel() {
@@ -1735,6 +1815,7 @@ async function triggerPreview() {
     } finally {
         builderState.previewLoading = false;
         renderPreviewPane();
+        if (builderState.previewError) scrollPreviewToTop();
     }
 }
 
@@ -1824,8 +1905,9 @@ function openSaveMasterModal() {
     modal.classList.remove('hidden');
 }
 
-// Ctrl+S / Cmd+S in the builder does what the Save button does; pressed again in the save
-// dialog it confirms. Captured so a focused textarea cannot swallow it.
+// Ctrl+S / Cmd+S in the builder saves to the current file and stays in the builder. Without a
+// current file it opens the save dialog, where pressing it again confirms. Captured so a focused
+// textarea cannot swallow it.
 document.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== 's') return;
     const builder = document.getElementById('builder-sec');
@@ -1835,9 +1917,61 @@ document.addEventListener('keydown', (e) => {
     if (modal && !modal.classList.contains('hidden')) {
         confirmSaveMaster();
     } else if (!isAnyModalOpen()) {
-        openSaveMasterModal();
+        if (builderState.filePath) saveMasterInPlace();
+        else openSaveMasterModal();
     }
 }, true);
+
+async function postMasterJson(path, master) {
+    const res = await fetch('/api/save_master_json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, master }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.status !== 'success') throw new Error(data.message || 'Failed to save master JSON.');
+    return data.path;
+}
+
+// Set the master path on the Create Assignment page and validate it immediately.
+function selectSavedMaster(path) {
+    const masterInput = document.getElementById('gen-master-path');
+    if (!masterInput) return;
+    masterInput.value = path;
+    syncGenerateNameFromPath();
+    validateMasterPath();
+}
+
+async function saveMasterInPlace() {
+    // Some number fields only store their value on losing focus.
+    const field = document.activeElement;
+    if (field && field.matches('input[type="number"]')) {
+        field.blur();
+        if (field.isConnected) field.focus({ preventScroll: true });
+    }
+    const master = buildMasterJsonPayload();
+    try {
+        const path = await postMasterJson(builderState.filePath, master);
+        builderState.savedJson = JSON.stringify(master);
+        selectSavedMaster(path);
+        flashBuilderSaved();
+    } catch (e) {
+        showMessageModal({ title: 'Not Saved', message: e.message || String(e) });
+    }
+}
+
+let builderSavedTimer = null;
+function flashBuilderSaved() {
+    const label = document.getElementById('builder-save-label');
+    if (!label) return;
+    label.textContent = '✓ Saved';
+    clearTimeout(builderSavedTimer);
+    builderSavedTimer = setTimeout(() => { label.textContent = '💾 Save Assignment JSON'; }, 1500);
+}
+
+function builderHasUnsavedChanges() {
+    return builderState.savedJson !== JSON.stringify(buildMasterJsonPayload());
+}
 
 function closeSaveMasterModal() {
     const modal = document.getElementById('save-master-modal');
@@ -1875,45 +2009,25 @@ async function confirmSaveMaster() {
     }
 
     try {
-        const res = await fetch('/api/save_master_json', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: path, master: masterPayload }),
+        const savedPath = await postMasterJson(path, masterPayload);
+        builderState.filePath = savedPath;
+        closeSaveMasterModal();
+        closeMasterBuilder({ skipConfirm: true });
+        selectSavedMaster(savedPath);
+        showMessageModal({
+            title: 'Saved Successfully',
+            message: `Master JSON saved to ${savedPath}.\nIt has been selected and validated on the Create Assignment page.`,
         });
-        const data = await res.json();
-        if (!res.ok || data.status !== 'success') {
-            if (status) {
-                status.textContent = data.message || 'Failed to save master JSON.';
-                status.className = 'classes-modal-status error';
-            }
-        } else {
-            builderState.filePath = data.path;
-            closeSaveMasterModal();
-            closeMasterBuilder({ skipConfirm: true });
-
-            // Set the master path on Create Assignment page and validate immediately
-            const masterInput = document.getElementById('gen-master-path');
-            if (masterInput) {
-                masterInput.value = data.path;
-                syncGenerateNameFromPath();
-                validateMasterPath();
-            }
-
-            showMessageModal({
-                title: 'Saved Successfully',
-                message: `Master JSON saved to ${data.path}.\nIt has been selected and validated on the Create Assignment page.`,
-            });
-        }
     } catch (e) {
         if (status) {
-            status.textContent = 'Error: ' + (e.message || String(e));
+            status.textContent = e.message || String(e);
             status.className = 'classes-modal-status error';
         }
     }
 }
 
 async function closeMasterBuilder({ skipConfirm = false } = {}) {
-    if (!skipConfirm) {
+    if (!skipConfirm && builderHasUnsavedChanges()) {
         const ok = await showConfirmModal({
             title: 'Leave without saving?',
             message: 'Go back without saving?',

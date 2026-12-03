@@ -12,8 +12,9 @@ export {
     crosshairCursor,
     highlightSpecialChars,
     placeholder,
+    tooltips,
 } from "@codemirror/view";
-export { defaultKeymap, history, historyKeymap, selectLine } from "@codemirror/commands";
+export { defaultKeymap, history, historyKeymap, indentLess, indentMore, selectLine } from "@codemirror/commands";
 export { bracketMatching, indentUnit } from "@codemirror/language";
 export { searchKeymap, highlightSelectionMatches, search } from "@codemirror/search";
-export { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+export { autocompletion, acceptCompletion, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
