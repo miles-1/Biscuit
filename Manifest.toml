@@ -2,7 +2,7 @@
 
 julia_version = "1.12.7"
 manifest_format = "2.0"
-project_hash = "47f39e565f524a700151c71b92c96ddeb9b89a45"
+project_hash = "8069d552ce4f6ca4a1ad553d6e3d24a7d32bd7e1"
 
 [[deps.ADTypes]]
 git-tree-sha1 = "5970c86505ae9c07bf5bc521ef2bbbb3849e8b7b"
@@ -86,7 +86,7 @@ uuid = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
 version = "1.11.0"
 
 [[deps.Biscuit]]
-deps = ["Base64", "CSV", "Colors", "Dates", "FileIO", "Flux", "HTTP", "Hungarian", "ImageIO", "JSON3", "Libdl", "LinearAlgebra", "OpenCV", "Oxygen", "Random", "SHA", "Serialization", "Sockets", "Statistics", "YAML", "ZipFile"]
+deps = ["Base64", "CSV", "Colors", "Dates", "FileIO", "Flux", "HTTP", "Hungarian", "ImageIO", "JSON3", "Libdl", "LinearAlgebra", "OpenCV", "Oxygen", "Poppler_jll", "Random", "SHA", "Serialization", "Sockets", "Statistics", "YAML", "ZipFile"]
 path = "."
 uuid = "3c8ea17f-cb20-4dd8-9331-be30d4796056"
 version = "0.1.0"
@@ -222,6 +222,11 @@ deps = ["Libdl", "MacroTools", "libcxxwrap_julia_jll"]
 git-tree-sha1 = "f7a997d3959648a818c45dda059a45844300b94d"
 uuid = "1f15a43c-97ca-5a2a-ae31-89f07a497df4"
 version = "0.17.5"
+
+[[deps.DBInterface]]
+git-tree-sha1 = "3b22439978973353092e8782275c59e62f611e3b"
+uuid = "a10d1c49-ce27-4219-8d33-6db1a4562965"
+version = "2.8.0"
 
 [[deps.DataAPI]]
 git-tree-sha1 = "abe83f3a2f1b857aac70ef8b269080af17764bbe"
@@ -645,6 +650,12 @@ version = "23.1.1+0"
 deps = ["Artifacts", "Pkg"]
 uuid = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
 version = "1.11.0"
+
+[[deps.LazyJLLWrappers]]
+deps = ["Artifacts", "Libdl", "Pkg", "Preferences", "TOML"]
+git-tree-sha1 = "4753919f2a12d14862eab9e4e4cfa2ed08af48d3"
+uuid = "21706172-204c-4d4f-5420-656854206f44"
+version = "1.2.7"
 
 [[deps.LazyModules]]
 git-tree-sha1 = "a560dd966b386ac9ae60bdd3a3d3a326062d3c3e"
@@ -1191,6 +1202,18 @@ git-tree-sha1 = "e24dc23107d426a096d3eae6c165b921e74c18e4"
 uuid = "fdea26ae-647d-5447-a871-4b548cad5224"
 version = "3.7.2"
 
+[[deps.SQLite]]
+deps = ["DBInterface", "Random", "SQLite_jll", "Serialization", "Tables", "WeakRefStrings"]
+git-tree-sha1 = "0393b6a3322096e1e269df61ef205a4acfb5a801"
+uuid = "0aa819cd-b072-5ff4-a722-6bc24af294d9"
+version = "1.11.0"
+
+[[deps.SQLite_jll]]
+deps = ["Artifacts", "JLLWrappers", "Libdl", "Zlib_jll", "dlfcn_win32_jll"]
+git-tree-sha1 = "ec7c8a5d23c3c5faf1c1e5a220840ecb8656b49d"
+uuid = "76ed43ae-9a5d-5a62-8c75-30186b810ce8"
+version = "3.54.1+0"
+
 [[deps.SciMLPublic]]
 git-tree-sha1 = "cf9aaf8b9ed5db993259ea8b24cf2b7ba9bd3b79"
 uuid = "431bcebd-1456-4ced-9d72-93c2757fff0b"
@@ -1624,6 +1647,12 @@ deps = ["ChainRulesCore", "MacroTools"]
 git-tree-sha1 = "c6a86c133861234450ab260dee01b42abd604095"
 uuid = "700de1a5-db45-46bc-99cf-38207098b444"
 version = "0.2.8"
+
+[[deps.dlfcn_win32_jll]]
+deps = ["Artifacts", "LazyJLLWrappers", "Libdl"]
+git-tree-sha1 = "0893150d2766f258f4e3fc2d4a4aa7097414cceb"
+uuid = "c4b69c83-5512-53e3-94e6-de98773c479f"
+version = "1.4.3"
 
 [[deps.eudev_jll]]
 deps = ["Artifacts", "JLLWrappers", "Libdl"]

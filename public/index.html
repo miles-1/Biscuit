@@ -66,10 +66,6 @@
                     <span class="menu-btn-num">3</span>
                     <span class="menu-btn-label">Grade Assignments</span>
                 </button>
-                <button type="button" class="menu-btn" data-slot="4" onclick="showSection('namereader-sec')">
-                    <span class="menu-btn-num">4</span>
-                    <span class="menu-btn-label">Name Recognition <em>(Optional)</em></span>
-                </button>
             </div>
         </div>
     </div>
@@ -124,7 +120,7 @@
             </div>
         </div>
 
-        <div class="split-view">
+        <div class="split-view" data-pane-key="builder">
             <!-- Left Pane: Typst Preview -->
             <div class="left-pane builder-left-pane">
                 <div class="builder-preview-toolbar">
@@ -135,7 +131,7 @@
                     </div>
                 </div>
                 <div id="builder-preview-content" class="builder-preview-container"></div>
-                <div id="builder-gv-resizer" class="builder-gv-resizer hidden" title="Drag to resize"></div>
+                <div id="builder-gv-resizer" class="pane-hdivider hidden" title="Drag to resize; double-click to reset"></div>
                 <div id="builder-global-vars-panel" class="builder-global-vars-panel hidden"></div>
             </div>
 
@@ -157,11 +153,12 @@
         <br>
         <div class="proc-source-row">
             <div id="proc-biscuit-group" class="proc-source-group">
-                <label for="proc-assnversions-path">Assignment Versions File Path (.assnversions):</label>
+                <label for="proc-assn-path">Assignment File (.assn):</label>
                 <div class="proc-input-row">
-                    <input type="text" id="proc-assnversions-path" oninput="syncProcessNameFromPath(); bustScanImageCache(); scheduleProcArchiveInfoRefresh()">
-                    <button type="button" onclick="pickFile('proc-assnversions-path', ['.assnversions'])">Browse</button>
+                    <input type="text" id="proc-assn-path" oninput="bustScanImageCache(); scheduleProcArchiveInfoRefresh()">
+                    <button type="button" onclick="pickFile('proc-assn-path', ['.assn'])">Browse</button>
                 </div>
+                <div id="proc-assn-status" class="proc-hint"></div>
             </div>
             <div class="proc-source-or">- OR -</div>
             <div id="proc-non-biscuit-group" class="proc-source-group">
@@ -188,14 +185,22 @@
                 </div>
             </div>
         </div>
-        <label>New File Name (without extension):</label><br>
-        <input type="text" id="proc-new-name" oninput="updateProcessNameStatus()">
-        <div id="proc-name-warning" style="font-size: 12px; margin-top: 4px;"></div><br>
+        <div id="proc-new-name-row" class="hidden">
+            <label>New File Name (without extension):</label><br>
+            <input type="text" id="proc-new-name" oninput="updateProcessNameStatus()">
+            <div id="proc-name-warning" style="font-size: 12px; margin-top: 4px;"></div><br>
+        </div>
         <div id="proc-namereader-row">
             <label class="proc-checkbox-label" for="proc-guess-names">
-                <input type="checkbox" id="proc-guess-names" disabled>
+                <input type="checkbox" id="proc-guess-names" disabled onchange="applyProcGuessRemainingState()">
                 Guess student names
             </label>
+            <div id="proc-guess-remaining-row" class="proc-sub-option hidden">
+                <label class="proc-checkbox-label" for="proc-guess-remaining">
+                    <input type="checkbox" id="proc-guess-remaining" checked disabled>
+                    Guess from remaining names
+                </label>
+            </div>
             <div id="proc-namereader-status" class="proc-hint"></div>
         </div>
         <br>
@@ -205,7 +210,7 @@
         <pre class="output" id="proc-output"></pre>
     </div>
 
-    <!-- 4. Name Recognition -->
+    <!-- Name Recognition (opened from the classes modal) -->
     <div id="namereader-sec" class="section hidden">
         <h2>Name Recognition</h2>
         <p>Train a name reader on the handwriting Biscuit has collected for a class. Crops from a handwritten name table are overlaid onto a randomly chosen blank name line from the package's <code>background_training_images</code> folder; crops taken straight off a scanned name line are used as they are.</p>
@@ -219,7 +224,7 @@
         <button type="button" id="nr-finetune-btn" onclick="trainNameReader(true)">Fine-Tune</button>
         <button type="button" id="nr-stop-btn" onclick="stopNameReaderTraining()" disabled>Cancel Training</button>
         <button type="button" id="nr-validate-btn" onclick="openNameDataValidation()">Validate Data</button>
-        <button type="button" onclick="goHome()">Back</button>
+        <button type="button" onclick="leaveNameReader()">Back</button>
         <h3>Output:</h3>
         <pre class="output" id="nr-output"></pre>
     </div>
@@ -247,7 +252,7 @@
                 </div>
             </div>
         </div>
-        <div class="split-view">
+        <div class="split-view" data-pane-key="verify">
             <div class="left-pane" id="verify-left-pane">
                 <div class="pane-loading hidden" id="verify-loading">
                     <span class="btn-spinner"></span>
@@ -301,10 +306,7 @@
                 <h2 class="toolbar-title">Assign Student Names</h2>
                 <div class="toolbar-actions">
                     <button style="font-weight: bold;" onclick="finishNameAssn()">Continue to Grading &rarr;</button>
-                    <button id="save-work-btn-assign" style="font-weight: bold;" onclick="saveWork()">
-                        <span class="btn-spinner hidden" id="save-work-spinner-assign"></span>
-                        <span id="save-work-label-assign">Save Work</span>
-                    </button>
+                    <span class="autosave-status" data-state="saved" title="Grading work saves into the .assn file automatically.">Saved</span>
                 </div>
                 <div class="toolbar-nav">
                     <div class="toolbar-nav-row">
@@ -314,7 +316,7 @@
                     </div>
                 </div>
             </div>
-            <div class="split-view">
+            <div class="split-view" data-pane-key="assign">
                 <div class="left-pane" id="assign-left-pane">
                     <!-- Image goes here -->
                     <div class="pane-loading hidden" id="assign-loading">
@@ -332,6 +334,8 @@
                     </div>
                     <div id="assign-name-warning" style="font-size: 12px; margin-top: 4px;"></div>
                     <button type="button" onclick="assignCurrentName()">Assign</button>
+                    <br><br>
+                    <button type="button" onclick="deleteCurrentAssn()">Delete Assn</button>
                 </div>
             </div>
             <div id="assign-focus-sentinel" class="focus-sentinel" tabindex="-1" aria-hidden="true"></div>
@@ -343,10 +347,8 @@
                 <h2 class="toolbar-title">Grade Questions</h2>
                 <div class="toolbar-actions">
                     <button style="font-weight: bold;" onclick="returnToNameAssn()">&larr; Return to Name Assignment</button>
-                    <button id="save-work-btn-grade" style="font-weight: bold;" onclick="saveWork()">
-                        <span class="btn-spinner hidden" id="save-work-spinner-grade"></span>
-                        <span id="save-work-label-grade">Save Work</span>
-                    </button>
+                    <button type="button" onclick="pickFeedbackTemplatesSource()" title="Copy feedback templates from another .assn of the same assignment">Import Templates</button>
+                    <span class="autosave-status" data-state="saved" title="Grading work saves into the .assn file automatically.">Saved</span>
                     <button id="finish-export-btn" style="font-weight: bold;" onclick="finishGrading()">
                         <span class="btn-spinner hidden" id="finish-export-spinner"></span>
                         <span id="finish-export-label">Finish &amp; Export</span>
@@ -368,8 +370,12 @@
                     </div>
                 </div>
             </div>
-            <div class="split-view">
+            <div class="split-view" data-pane-key="grade">
                 <div class="left-pane" id="grade-left-pane">
+                    <div class="pane-scroll-btns">
+                        <button type="button" onclick="scrollGradeToQuestion()" title="Scroll to the current question">Question</button>
+                        <button type="button" onclick="scrollGradeToStart()" title="Scroll to the top of the scan">Start</button>
+                    </div>
                     <div class="pane-loading hidden" id="grade-loading">
                         <span class="btn-spinner"></span>
                         <span>Loading...</span>
@@ -378,9 +384,13 @@
                         <div id="grade-q-line" class="q-line hidden"></div>
                     </div>
                 </div>
-                <div class="right-pane" id="grade-right-pane">
-                    <div id="question-info"></div>
-                    <div id="grading-options"></div>
+                <div class="right-pane grade-right-pane" id="grade-right-pane">
+                    <div class="grade-right-top" id="grade-right-top">
+                        <div id="question-info"></div>
+                        <div id="grading-options"></div>
+                    </div>
+                    <div id="grade-feedback-divider"></div>
+                    <div class="grade-feedback-panel" id="grade-feedback-panel"></div>
                 </div>
             </div>
             <div id="grade-focus-sentinel" class="focus-sentinel" tabindex="-1" aria-hidden="true"></div>
@@ -401,18 +411,6 @@
             </div>
             <div id="file-picker-list">
                 <!-- Entries go here -->
-            </div>
-        </div>
-    </div>
-
-    <div id="existing-tmp-modal" class="hidden modal-overlay">
-        <div class="modal-card">
-            <h3>Existing Temp Data Found</h3>
-            <p id="existing-tmp-message"></p>
-            <div class="modal-actions">
-                <button id="existing-tmp-load-btn">Load Existing Data</button>
-                <button id="existing-tmp-replace-btn">Delete Existing and Reload</button>
-                <button id="existing-tmp-cancel-btn">Cancel</button>
             </div>
         </div>
     </div>
@@ -589,6 +587,7 @@
     </div>
 
     <script src="app-globals.js"></script>
+    <script src="app-panes.js"></script>
     <script src="app-setup.js"></script>
     <script src="app-name-validate.js"></script>
     <script src="app-builder.js"></script>

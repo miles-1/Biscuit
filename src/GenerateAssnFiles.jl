@@ -1,7 +1,7 @@
 module GenerateAssnFiles
 
 using Random
-using ..ArchiveUtils
+using ..AssnStore
 using ..JsonIO
 using ..Commands
 
@@ -54,7 +54,7 @@ function _validate_random_vars(random_vars, path::String)::Nothing
         if !isa(var_spec, Dict)
             _validation_error(var_path, "must be an object with `name`, `type`, `min`, and `max`.")
         end
-        allowed = Set(["name", "type", "min", "max", "digits"])
+        allowed = Set(["name", "type", "min", "max", "digits", "length"])
         required = Set(["name", "type", "min", "max"])
         _require_allowed_and_required_keys(var_spec, var_path, allowed, required)
 
@@ -94,6 +94,26 @@ function _validate_random_vars(random_vars, path::String)::Nothing
             if !_is_nonnegative_integer(digits)
                 _validation_error("$var_path.digits", "must be a nonnegative integer.")
             end
+        end
+        if haskey(var_spec, "length") && !_is_positive_integer(var_spec["length"])
+            _validation_error("$var_path.length", "must be a positive integer.")
+        end
+    end
+    return nothing
+end
+
+# The builder's Default Points: per-question points for each type it covers (per statement for
+# true/false). Questions still carry their own `points`; this only records the setting.
+const DEFAULT_POINTS_TYPES = Set(["multiple_choice", "true_false", "fill_blank", "essay"])
+
+function _validate_default_points(default_points, path::String)::Nothing
+    if !isa(default_points, Dict)
+        _validation_error(path, "must be an object mapping question types to points.")
+    end
+    _require_allowed_and_required_keys(default_points, path, DEFAULT_POINTS_TYPES, Set{String}())
+    for (k, v) in default_points
+        if !_is_nonnegative_number(v)
+            _validation_error("$path.$k", "must be a nonnegative number.")
         end
     end
     return nothing
@@ -369,6 +389,7 @@ function validate_master_json(master::Dict{String, Any})::Nothing
         "global_vars",
         "single_doc_export",
         "will_print_double_sided",
+        "default_points",
         "questions",
     ])
     _require_allowed_and_required_keys(master, "root", allowed_top_level, Set(["assn_type", "title", "questions"]))
@@ -396,6 +417,9 @@ function validate_master_json(master::Dict{String, Any})::Nothing
     end
     if haskey(master, "random_vars")
         _validate_random_vars(master["random_vars"], "root.random_vars")
+    end
+    if haskey(master, "default_points")
+        _validate_default_points(master["default_points"], "root.default_points")
     end
     if haskey(master, "global_vars") && !isnothing(master["global_vars"]) && !isa(master["global_vars"], AbstractString)
         _validation_error("root.global_vars", "should be a string with valid typst code that gives a typst dictionary.")
@@ -563,12 +587,14 @@ function _sample_random_vars(random_vars::AbstractVector, rng::AbstractRNG)::Dic
     for spec in random_vars
         min_val = spec["min"]
         max_val = spec["max"]
-        values[spec["name"]] = if spec["type"] == "int"
+        draw() = if spec["type"] == "int"
             rand(rng, Int(min_val):Int(max_val))
         else
             val = rand(rng) * (Float64(max_val) - Float64(min_val)) + Float64(min_val)
             round(val; digits=get(spec, "digits", 2))
         end
+        # A var with `length` is an array of that many values, each drawn like the scalar version.
+        values[spec["name"]] = haskey(spec, "length") ? [draw() for _ in 1:Int(spec["length"])] : draw()
     end
     return values
 end
@@ -692,8 +718,17 @@ function generate_assn_files(
     else
         first(splitext(basename(master_file_raw)))
     end
-    assn_versions_file = joinpath(base_dir, stem * ".assnversions")
-    
+    assn_file = joinpath(base_dir, stem * ".assn")
+    # One .assn holds a printing for its whole life; never replace one that already has scans.
+    existing = assn_file_summary(assn_file)
+    if existing["exists"]
+        if haskey(existing, "error")
+            throw(ArgumentError("$(stem).assn already exists and can't be read ($(existing["error"])). Pick a different name."))
+        elseif existing["batch_count"] > 0
+            throw(ArgumentError("$(stem).assn already has scanned work in it. Pick a different name."))
+        end
+    end
+
     mktempdir(base_dir) do temp_dir_raw
         temp_dir = abspath(temp_dir_raw)
         println("Created: $(replace(relpath(temp_dir), "\\" => "/"))")
@@ -704,14 +739,19 @@ function generate_assn_files(
         selection_file = generate_selection_json(; master_file, output_dir=temp_dir)
         generate_pdf(; master_file, selection_file, single_doc_export, will_print_double_sided)
         generate_page_elements_json(; master_file, selection_file, output_dir=temp_dir)
+        open(joinpath(temp_dir, BATCHES_FILE), "w") do f
+            json_print(f, new_batches())
+        end
         create_archive(;
-            archive_path=assn_versions_file,
+            archive_path=assn_file,
             master_file,
             json_dir=temp_dir,
             class_csv_file=class_csv_file,
         )
     end
-    println("Created: $assn_versions_file")
+    println("Created: $assn_file (no scans yet; Process Scans adds them)")
+    note = sync_folder_note(assn_file)
+    note === nothing || println(note)
     return nothing
 end
 

@@ -65,57 +65,200 @@ function compile_feedback_bundle(;
         println("The folder $output_dir already existed, so it was deleted.")
     end
     scanned_pages_file = ProcessScans.write_assn_scanned_pages(annotated_scan_folder)
-    # Typst stdin compile resolves json()/image() paths relative to CWD; absolute paths get
-    # mis-joined onto the project root (e.g. /Users/... → <cwd>/Users/...).
+    # Typst stdin compile resolves json()/image() paths relative to its working directory (the
+    # project root), so run it in the folder holding the exported files and pass relative paths.
+    work_dir = dirname(abspath(grading_data_file))
+    rel(path) = replace(relpath(abspath(path), work_dir), "\\" => "/")
     typst_compile_feedback_bundle(;
-        grading_data_file=replace(relpath(grading_data_file), "\\" => "/"),
-        annotated_scan_folder=replace(relpath(annotated_scan_folder), "\\" => "/"),
-        assn_scanned_pages_file=replace(relpath(scanned_pages_file), "\\" => "/"),
+        grading_data_file=rel(grading_data_file),
+        annotated_scan_folder=rel(annotated_scan_folder),
+        assn_scanned_pages_file=rel(scanned_pages_file),
         output_dir=abspath(output_dir),
+        work_dir,
     )
     return nothing
 end
 
-function _name_from_processed_entry(processed_entry)::Union{Nothing, String}
-    isa(processed_entry, AbstractDict) || return nothing
-    raw = get(processed_entry, "name", nothing)
-    isa(raw, AbstractString) || return nothing
-    stripped = strip(String(raw))
-    return isempty(stripped) ? nothing : stripped
+
+"The store of the .assn open for grading / Verify Scans, or `nothing`."
+function _session_store()::Union{Store, Nothing}
+    store = get(STATE, "assn_store", nothing)
+    return (store isa Store && isopen(store)) ? store : nothing
 end
 
-function _read_file_from_temp(file_name::String; give_default::Bool=false)::Union{Dict,NamedTuple,AbstractVector}
-    temp_dir = STATE["temp_archive_dir"]
-    @assert !isnothing(temp_dir) "Temp archive directory not initialized"
-    target_file = joinpath(temp_dir, file_name)
-    if !isfile(target_file)
-        if give_default
-            return Dict()
-        else
-            error("Expected file $file_name in archive, none found")
+function _require_session_store()::Store
+    store = _session_store()
+    store === nothing && error("No assignment file is open.")
+    return store
+end
+
+function _stop_open_by_timer!()::Nothing
+    timer = get(STATE, "open_by_timer", nothing)
+    timer isa Timer && close(timer)
+    STATE["open_by_timer"] = nothing
+    return nothing
+end
+
+"""
+Close the open .assn session (if any): stop the heartbeat, clear this process's `open_by` mark,
+and close the store. Grading work is already saved by then.
+"""
+function _close_assn_session!()::Nothing
+    _stop_open_by_timer!()
+    store = get(STATE, "assn_store", nothing)
+    if store isa Store && isopen(store)
+        try
+            release_open_by!(store)
+        catch e
+            @warn "Could not clear open_by mark" exception=e
+        end
+        close(store)
+    end
+    STATE["assn_store"] = nothing
+    STATE["assn_archive_path"] = nothing
+    STATE["assn_session_purpose"] = nothing
+    return nothing
+end
+
+const OPEN_BY_HEARTBEAT_SECONDS = 60
+
+"""
+Make `store` the open session: mark it as open by this computer and refresh that mark every
+minute, so another computer opening the same synced file can warn first.
+"""
+function _start_assn_session!(store::Store, path::AbstractString; purpose::AbstractString="grading")::Nothing
+    _close_assn_session!()
+    STATE["assn_store"] = store
+    STATE["assn_archive_path"] = String(path)
+    STATE["assn_session_purpose"] = String(purpose)
+    try
+        claim_open_by!(store)
+    catch e
+        @warn "Could not record open_by mark" exception=e
+    end
+    STATE["open_by_timer"] = Timer(OPEN_BY_HEARTBEAT_SECONDS; interval=OPEN_BY_HEARTBEAT_SECONDS) do _
+        try
+            isopen(store) && claim_open_by!(store)
+        catch e
+            @warn "Could not refresh open_by heartbeat" exception=e
         end
     end
-    if endswith(lowercase(target_file), ".json")
-        return json_parsefile(target_file)
-    elseif endswith(lowercase(target_file), ".csv")
-        return CSV.read(target_file, NamedTuple)
+    return nothing
+end
+
+function _same_path(a, b)::Bool
+    (isa(a, AbstractString) && isa(b, AbstractString)) || return false
+    return abspath(String(a)) == abspath(String(b))
+end
+
+# The scan_results.json entries of the file's latest batch (Verify Scans only ever shows that one).
+function _latest_batch_results(store::Store, results)::Vector{Any}
+    results isa AbstractVector || return Any[]
+    latest = latest_batch(read_batches(store))
+    latest === nothing && return Any[]
+    n = get(latest, "batch", nothing)
+    return Any[r for r in results if r isa AbstractDict && get(r, "batch", nothing) == n]
+end
+
+"True when `path` is the .assn open in this server's grading / Verify Scans session."
+_is_session_file(path)::Bool = _session_store() !== nothing && _same_path(STATE["assn_archive_path"], path)
+
+"""
+Make sure Process Scans may write a batch into `assn_file`: a grading session on it must be
+closed first (its view of the file would go stale), while Verify Scans' own session is closed here,
+since Finalize is what Verify runs Process Scans for. Another computer's fresh `open_by` heartbeat
+is checked by `process_scans` itself.
+"""
+function _release_file_for_processing!(assn_file::AbstractString)::Nothing
+    _is_session_file(assn_file) || return nothing
+    if STATE["assn_session_purpose"] == "verify"
+        _close_assn_session!()
+        return nothing
+    end
+    throw(ArgumentError(
+        "$(basename(String(assn_file))) is open in Grade Assignments. Leave grading (Back or Home) " *
+        "before adding scans to it."
+    ))
+end
+
+"Status of a `.assn` for the Create Assignment / Process Scans screens (see `assn_file_summary`)."
+function assn_status(path::AbstractString)::Dict{String, Any}
+    out = assn_file_summary(path)
+    out["open_in_grading"] = _is_session_file(path) && STATE["assn_session_purpose"] != "verify"
+    out["processing"] = _same_path(STATE["processing_assn_path"], path)
+    if out["exists"] && !haskey(out, "error")
+        host = try
+            with_store(open_elsewhere_host, path)
+        catch
+            nothing
+        end
+        out["open_elsewhere_host"] = host
+    end
+    return out
+end
+
+const _PNG_HEADERS = [
+    "Content-Type" => "image/png",
+    "Cache-Control" => "no-store, no-cache, must-revalidate",
+    "Pragma" => "no-cache",
+]
+
+# Page numbers stored under `annotated/assn_<id>/` (files named like 0002.png).
+function _store_scanned_pages(store, assn_id::AbstractString)::Vector{Int64}
+    prefix = "annotated/assn_$assn_id/"
+    pages = Int64[]
+    for path in list_files(store; prefix)
+        m = match(r"^(\d+)\.png$"i, path[(length(prefix) + 1):end])
+        m === nothing || push!(pages, parse(Int64, m.captures[1]))
+    end
+    return sort!(pages)
+end
+
+function _read_from_store(store::Store, file_name::String; give_default::Bool=false)::Union{Dict,NamedTuple,AbstractVector}
+    bytes = read_file(store, file_name)
+    if bytes === nothing
+        give_default && return Dict()
+        error("Expected file $file_name in the assignment file, none found")
+    end
+    if endswith(lowercase(file_name), ".json")
+        return json_parse(bytes)
+    elseif endswith(lowercase(file_name), ".csv")
+        return CSV.read(IOBuffer(bytes), NamedTuple)
     else
-        error("Expected file $file_name in archive, but it is not a .json or .csv file")
+        error("Expected file $file_name in the assignment file, but it is not a .json or .csv file")
     end
 end
 
+_read_from_store(file_name::String; give_default::Bool=false) =
+    _read_from_store(_require_session_store(), file_name; give_default)
+
 """
-Find the single class roster CSV in a directory (archive root / temp dir).
-Returns absolute path, or `nothing` if none. Errors if more than one `.csv` exists.
+The store's single top-level class roster CSV path (e.g. `Period 3.csv`), or `nothing` if there is
+none. Errors if there is more than one.
 """
-function find_roster_csv_path(dir::AbstractString)::Union{String, Nothing}
-    isdir(dir) || return nothing
-    csvs = sort(filter(f -> endswith(lowercase(f), ".csv"), readdir(dir)))
+function store_roster_entry(store::Store)::Union{String, Nothing}
+    csvs = filter(list_files(store)) do name
+        endswith(lowercase(name), ".csv") && !occursin('/', name) && !startswith(name, ".")
+    end
     isempty(csvs) && return nothing
     length(csvs) > 1 && error(
-        "Archive directory $(repr(dir)) contains multiple CSV files ($(join(csvs, ", "))); expected at most one class roster CSV."
+        "$(basename(store.path)) contains multiple CSV files ($(join(csvs, ", "))); expected at most one class roster CSV."
     )
-    return joinpath(dir, csvs[1])
+    return csvs[1]
+end
+
+"""
+Run `f(csv_path)` on the store's roster written out to a scratch file (keeping its name, which is
+the class name), or return `nothing` when the store has no roster.
+"""
+function _with_store_roster(f::Function, store::Store)
+    entry = store_roster_entry(store)
+    entry === nothing && return nothing
+    return mktempdir() do dir
+        path = joinpath(dir, entry)
+        write(path, read_file(store, entry))
+        f(path)
+    end
 end
 
 function roster_class_name_from_path(csv_path::AbstractString)::String
@@ -191,306 +334,56 @@ function roster_sync_status(archive_csv_path::Union{Nothing, AbstractString})::D
 end
 
 """
-The archive's single top-level roster CSV entry name, or `nothing` when there is
-not exactly one.
-"""
-function archive_roster_entry_name(archive_path::AbstractString)::Union{Nothing, String}
-    entries = try
-        archive_entry_names(archive_path)
-    catch
-        return nothing
-    end
-    csvs = sort(filter(entries) do name
-        endswith(lowercase(name), ".csv") && !occursin('/', name) && !startswith(name, ".")
-    end)
-    return length(csvs) == 1 ? csvs[1] : nothing
-end
-
-"""
     archive_roster_status(archive_path)
 
-`roster_sync_status` for an `.assn` / `.assnversions` file, reading just the
-roster entry out of the archive rather than unpacking all of it.
+`roster_sync_status` for an `.assn` file.
 """
 function archive_roster_status(archive_path::AbstractString)::Dict{String, Any}
-    entry = archive_roster_entry_name(archive_path)
-    entry === nothing &&
-        return Dict{String, Any}("class_name" => nothing, "app_roster_exists" => false, "differs" => false)
-    return mktempdir() do dir
-        dest = joinpath(dir, basename(entry))
-        extract_archive_entry(archive_path, entry, dest) === nothing &&
-            return Dict{String, Any}("class_name" => nothing, "app_roster_exists" => false, "differs" => false)
-        status = roster_sync_status(dest)
-        status["archive_roster_path"] = String(archive_path)
-        return status
+    none = Dict{String, Any}("class_name" => nothing, "app_roster_exists" => false, "differs" => false)
+    status = try
+        with_store(archive_path) do store
+            store_roster_status(store)
+        end
+    catch e
+        e isa OldAssnFormatError && rethrow()
+        return none
     end
+    return status === nothing ? none : status
 end
 
-"""
-Copy the app's class roster over the one in an unpacked archive directory, keeping
-the archive's file name so the archive never ends up with two rosters.
-"""
-function apply_app_roster_to_dir(archive_dir::AbstractString)::Dict{String, Any}
-    archive_csv = find_roster_csv_path(archive_dir)
-    archive_csv === nothing && throw(ArgumentError("This archive has no class roster CSV to update."))
-    status = roster_sync_status(archive_csv)
-    status["app_roster_exists"] || throw(ArgumentError(
-        "No class named $(repr(status["class_name"])) is registered in the app."
-    ))
-    cp(status["app_roster_path"], archive_csv; force=true)
+"`roster_sync_status` for the roster inside `store`, or `nothing` when it has none."
+function store_roster_status(store::Store)::Union{Dict{String, Any}, Nothing}
+    status = _with_store_roster(roster_sync_status, store)
+    status === nothing && return nothing
+    status["archive_roster_path"] = store.path
     return status
 end
 
-function _read_roster_from_temp(; give_default::Bool=false)
-    temp_dir = STATE["temp_archive_dir"]
-    @assert !isnothing(temp_dir) "Temp archive directory not initialized"
-    path = find_roster_csv_path(temp_dir)
-    if path === nothing
+"""
+Copy the app's class roster over the one in an assignment file, keeping the file's roster name
+so it never ends up with two rosters.
+"""
+function apply_app_roster_to_store!(store::Store)::Dict{String, Any}
+    entry = store_roster_entry(store)
+    entry === nothing && throw(ArgumentError("This assignment file has no class roster CSV to update."))
+    status = store_roster_status(store)
+    status["app_roster_exists"] || throw(ArgumentError(
+        "No class named $(repr(status["class_name"])) is registered in the app."
+    ))
+    write_file!(store, entry, read(status["app_roster_path"]))
+    return status
+end
+
+function _read_session_roster(; give_default::Bool=false)
+    store = _require_session_store()
+    roster = _with_store_roster(store) do path
+        (path=store.path, class_name=roster_class_name_from_path(path), table=read_roster_table(path))
+    end
+    if roster === nothing
         give_default && return nothing
-        error("Expected a class roster CSV in the archive, none found")
+        error("Expected a class roster CSV in the assignment file, none found")
     end
-    return (path=path, class_name=roster_class_name_from_path(path), table=read_roster_table(path))
-end
-
-function _score_from_answer(
-    q_type::String,
-    detected_answer::Union{Integer,AbstractString,AbstractVector},
-    correct_answer::Union{Nothing,Integer,AbstractString,AbstractVector},
-    points::Real,
-)::Float64
-    # Missing/null correct_answer on MC/TF → participation credit.
-    if isnothing(correct_answer)
-        if q_type == "multiple_choice"
-            return isa(detected_answer, Integer) ? Float64(points) : 0.0
-        end
-        if q_type == "true_false"
-            @assert isa(detected_answer, AbstractVector) "`detected_answer` for true_false question was not a vector"
-            return all(a -> isa(a, Bool), detected_answer) ? Float64(points) : 0.0
-        end
-        return 0.0
-    end
-    if q_type == "multiple_choice"
-        return detected_answer == correct_answer ? points : 0.0
-    end
-    if q_type == "true_false"
-        @assert isa(detected_answer, AbstractVector) "`detected_answer` for true_false question was not a vector"
-        correct_count = 0
-        for (i, ans) in enumerate(detected_answer)
-            expected_true = (i - 1) ∈ correct_answer
-            if ans === expected_true
-                correct_count += 1
-            end
-        end
-        return (correct_count / length(detected_answer)) * points
-    end
-    return 0.0
-end
-
-function _build_grading_data_from_archive()::Dict{Int64, Dict{String, Any}}
-    processed = _read_file_from_temp("processed_assn_data.json")
-    master = _read_file_from_temp("master.json")
-    selection = _read_file_from_temp("selection.json")
-    page_elements = _read_file_from_temp("page_elements.json"; give_default=true)
-    grading_data = Dict{Int64, Dict{String, Any}}()
-
-    function flatten_master_questions(questions::AbstractVector, path::String="")::Vector{Dict{String, Any}}
-        results = Vector{Dict{String, Any}}()
-        for (i, q) in enumerate(questions)
-            indx0 = i - 1 # shifted for zero-indexing
-            q_path = isempty(path) ? string(indx0) : string(path, ".", indx0)
-            if isa(q, Dict) && haskey(q, "questions")
-                append!(results, flatten_master_questions(q["questions"], q_path))
-            else
-                q["id"] = "q" * q_path
-                push!(results, q)
-            end
-        end
-        return results
-    end
-
-    function flatten_selection_questions(questions::AbstractVector, path::String="")::Vector{Dict{String, Any}}
-        results = Vector{Dict{String, Any}}()
-        for q in questions
-            q_indx = if isa(q, Int64)
-                q
-            elseif isa(q, Dict)
-                @assert haskey(q, "indx") "question dictionary missing indx field in selection json"
-                get(q, "indx", -1)
-            else
-                error("question is neither int nor object in selection json")
-            end
-            q_path = isempty(path) ? string(q_indx) : string(path, ".", q_indx)
-            if isa(q, Dict) && haskey(q, "questions")
-                append!(results, flatten_selection_questions(q["questions"], q_path))
-            elseif isa(q, Int64)
-                push!(results, Dict("id" => "q" * q_path))
-            else
-                q["id"] = "q" * q_path
-                push!(results, q)
-            end
-        end
-        return results
-    end
-
-    function adjusted_correct_answer(master_q::Dict, version_node::Dict)
-        master_ca = get(master_q, "correct_answer", nothing)
-        if isnothing(master_ca)
-            return nothing
-        end
-        q_type = String(master_q["type"])
-        if q_type == "true_false"
-            @assert isa(master_ca, AbstractVector) "master correct answer for true_false question must be a vector, got $(typeof(master_ca))"
-            @assert all(_is_json_int, master_ca) "master correct answer for true_false question must be vector of integers, got $(typeof(master_ca))"
-            master_ca = _as_int64_vector(master_ca)
-        elseif q_type == "multiple_choice"
-            @assert isa(master_ca, Integer) || _is_json_int(master_ca) "master correct answer for multiple_choice question must be integer, got $(typeof(master_ca))"
-            master_ca = Int64(master_ca)
-        end
-        perm = get(version_node, "option_permutation", nothing)
-        if isnothing(perm) || !isa(perm, AbstractVector)
-            return master_ca
-        end
-        perm = Int64.(perm)
-        if q_type == "multiple_choice"
-            pos = findfirst(==(master_ca), perm)
-            @assert !isnothing(pos) "correct answer index missing from permutation"
-            return pos - 1 # convert to zero-indexing
-        elseif q_type == "true_false"
-            master_true = Set(master_ca)
-            adjusted = Int64[]
-            for (i, orig_indx) in enumerate(perm)
-                if orig_indx in master_true
-                    push!(adjusted, i - 1) # convert to zero-indexing
-                end
-            end
-            return adjusted
-        end
-        return master_ca
-    end
-
-    function attach_master_answer!(q_entry::Dict, master_q::Dict, version_node::Dict)
-        q_type = String(get(master_q, "type", ""))
-        (q_type == "multiple_choice" || q_type == "true_false") || return
-        nopts = if haskey(master_q, "options")
-            length(master_q["options"])
-        elseif haskey(master_q, "func_options")
-            length(master_q["func_options"])
-        else
-            return
-        end
-        nopts > 0 || return
-        perm = get(version_node, "option_permutation", nothing)
-        identity = collect(0:(nopts - 1))
-        if isnothing(perm) || !isa(perm, AbstractVector) || length(perm) != nopts
-            perm = identity
-        else
-            perm = Int64.(perm)
-        end
-        # Omit identity permutations; readers treat missing as 0..n-1.
-        if perm != identity
-            q_entry["option_permutation"] = perm
-        end
-        ans = get(q_entry, "answer", nothing)
-        if q_type == "multiple_choice"
-            if ans == "unanswered" || ans == "unknown"
-                q_entry["master_answer"] = ans
-            elseif isa(ans, Integer)
-                idx = Int64(ans) + 1
-                @assert 1 <= idx <= nopts "MC answer index out of range"
-                q_entry["master_answer"] = perm[idx]
-            end
-        elseif q_type == "true_false" && isa(ans, AbstractVector)
-            selected = Vector{Any}(undef, nopts)
-            fill!(selected, "unanswered")
-            for (k, v) in enumerate(ans)
-                selected[perm[k] + 1] = v
-            end
-            q_entry["master_answer"] = selected
-        end
-        return nothing
-    end
-
-    # make master lookup: key is question id, value is question
-    @assert haskey(master, "questions") "master json is missing \"questions\" field"
-    all_master_questions = flatten_master_questions(master["questions"])
-    master_lookup = Dict{String, Dict}()
-    for q in all_master_questions
-        master_lookup[q["id"]] = q
-    end
-    # make selection lookup: key is assn index, value is version dictionary
-    selection_lookup = Dict{Int64, Dict}()
-    @assert haskey(selection, "versions") && isa(selection["versions"], AbstractVector) "selection json is missing \"versions\" field that is an array"
-    for ver in selection["versions"]
-        @assert isa(ver, Dict) "one version was not a dictionary in \"versions\" within selection json"
-        # The answer-key entry has is_key=true and no assn_id; only student versions are graded.
-        if Bool(get(ver, "is_key", false))
-            continue
-        end
-        @assert haskey(ver, "assn_id") "student version in selection json is missing assn_id"
-        @assert haskey(ver, "questions") "version in selection json is missing questions"
-        selection_lookup[Int64(ver["assn_id"])] = ver
-    end
-    # collect information for version questions
-    for (assn_id, processed_entry) in pairs(processed)
-        assn_id_int = parse(Int64, assn_id)
-        assn_version = get(selection_lookup, assn_id_int, nothing)
-        @assert !isnothing(assn_version) "assn version not found for assn id $assn_id"
-        selection_version_all_questions = flatten_selection_questions(assn_version["questions"])
-        processed_questions = begin
-            @assert isa(processed_entry, AbstractDict) "processed_assn_data entry for assn id $assn_id must be an object"
-            @assert haskey(processed_entry, "questions") "processed_assn_data entry for assn id $assn_id is missing `questions`"
-            _pad_processed_questions_for_missing_pages(
-                processed_entry["questions"],
-                assn_id_int,
-                page_elements,
-            )
-        end
-        @assert length(selection_version_all_questions) == length(processed_questions) "discrepancy in number of questions between processed json and selection json for assn id $assn_id"
-        # collect information from processed json and correct answer from master + selection jsons
-        for (i, sel_ver_q) in enumerate(selection_version_all_questions)
-            q_entry = processed_questions[i]
-            @assert isa(q_entry, Dict) "found question in processed json that is not an object for assn id $assn_id"
-            # Scan-internal fields: keep q_height for UI scroll positioning; drop the rest.
-            delete!(q_entry, "bubble_densities")
-            delete!(q_entry, "left_bubble_positions")
-            q_id = q_entry["id"] = sel_ver_q["id"]
-            @assert haskey(master_lookup, q_id) "master lookup expected to have key $q_id, but it is missing"
-            master_q = master_lookup[q_id]
-            ca = adjusted_correct_answer(master_q, sel_ver_q)
-            if !isnothing(ca)
-                q_entry["correct_answer"] = ca
-            end
-            attach_master_answer!(q_entry, master_q, sel_ver_q)
-            is_without_points = !haskey(master_q, "points")
-            is_pregraded = haskey(q_entry, "answer") && (
-                (master_q["type"] == "multiple_choice" && (isa(q_entry["answer"], Integer) || q_entry["answer"] == "unanswered")) ||
-                (master_q["type"] == "true_false" && all(i -> isa(i, Bool) || i == "unanswered", q_entry["answer"]))
-            )
-            if !is_without_points
-                q_entry["max_points"] = master_q["points"]
-            end
-            if is_without_points || is_pregraded
-                q_entry["is_graded"] = true
-            end
-            if is_pregraded && !is_without_points
-                q_entry["points"] = _score_from_answer(
-                    master_q["type"],
-                    q_entry["answer"],
-                    ca,
-                    master_q["points"],
-                )
-            end
-        end
-        # save questions for version
-        entry = Dict{String, Any}("questions" => processed_questions)
-        guessed = _name_from_processed_entry(processed_entry)
-        if guessed !== nothing
-            entry["name"] = guessed
-            entry["name_guessed"] = true
-        end
-        grading_data[assn_id_int] = entry
-    end
-    return grading_data
+    return roster
 end
 
 # `page => number of questions` for one assignment version in page_elements.json.
@@ -526,35 +419,6 @@ function _missing_layout_pages(scan_results, page_elements)::Vector{NamedTuple}
     return out
 end
 
-function _pad_processed_questions_for_missing_pages(processed_questions, assn_id_int::Int64, page_elements)::Vector
-    isa(processed_questions, AbstractVector) || return processed_questions
-    pe = get(page_elements, string(assn_id_int), nothing)
-    pe === nothing && return processed_questions
-    by_page = Dict{Int64, Vector{Any}}()
-    for q in processed_questions
-        isa(q, AbstractDict) && haskey(q, "page") || continue
-        push!(get!(() -> Any[], by_page, Int64(q["page"])), q)
-    end
-    out = Any[]
-    for page in sort!(parse.(Int64, collect(keys(pe))))
-        page_elems = get(pe, string(page), Dict())
-        q_heights = get(page_elems, "q_heights", [])
-        have = get(by_page, page, nothing)
-        if have === nothing || isempty(have)
-            have = Any[Dict{String, Any}("page" => page) for _ in q_heights]
-        end
-        # Questions on missing or unscanned pages have no scanned position, so grading and the
-        # feedback PDFs fall back to where the question was printed.
-        for (k, q) in enumerate(have)
-            if isa(q, AbstractDict) && !haskey(q, "q_height") && k <= length(q_heights)
-                q["layout_q_frac"] = Float64(q_heights[k][2]) / ProcessScans.pdf_height
-            end
-        end
-        append!(out, have)
-    end
-    return out
-end
-
 function _selection_question_paths(questions::AbstractVector, prefix::Vector{Int64}=Int64[])::Vector{Vector{Int64}}
     paths = Vector{Vector{Int64}}()
     for node in questions
@@ -573,11 +437,10 @@ _has_typed_answer(ca) = isa(ca, AbstractString) ? !isempty(strip(ca)) : (isa(ca,
 # Essay and fill-in-the-blank answers are Typst markup that can use each version's random values,
 # so every scanned version gets its own render. Identical SVGs are stored once, in `svgs`, and
 # `answers[assn_id][question_id]` is an index into it.
-function _build_answer_svgs_from_archive()::Dict{String, Any}
-    temp_dir = String(STATE["temp_archive_dir"])
-    master = _read_file_from_temp("master.json")
-    selection = _read_file_from_temp("selection.json")
-    processed = _read_file_from_temp("processed_assn_data.json")
+function _build_answer_svgs_from_store(store::Store)::Dict{String, Any}
+    master = _read_from_store(store, "master.json")
+    selection = _read_from_store(store, "selection.json")
+    processed = _read_from_store(store, "processed_assn_data.json")
     answered_ids = Set{String}(
         q["id"] for q in _flatten_master_questions_export(master["questions"])
         if get(q, "type", "") in ("essay", "fill_blank") && _has_typed_answer(get(q, "correct_answer", nothing))
@@ -595,8 +458,11 @@ function _build_answer_svgs_from_archive()::Dict{String, Any}
         "answers" => Dict{String, Any}(),
     )
     isempty(jobs) && return result
-    # Typst only reads files under its root, which is the temp archive dir.
-    render_dir = mktempdir(temp_dir; prefix=".answers_")
+    # Typst only reads files under its root, so render in a scratch folder holding the inputs.
+    temp_dir = mktempdir()
+    render_dir = mkpath(joinpath(temp_dir, ".answers"))
+    write(joinpath(temp_dir, "master.json"), read_file(store, "master.json"))
+    write(joinpath(temp_dir, "selection.json"), read_file(store, "selection.json"))
     try
         jobs_file = joinpath(render_dir, "jobs.json")
         open(jobs_file, "w") do f
@@ -623,7 +489,7 @@ function _build_answer_svgs_from_archive()::Dict{String, Any}
             end
         end
     finally
-        rm(render_dir; recursive=true, force=true)
+        rm(temp_dir; recursive=true, force=true)
     end
     return result
 end
@@ -737,6 +603,8 @@ end
 
 function _csv_number_field(value)::String
     (value === missing || value === nothing) && return ""
+    # Sums of 2-decimal scores pick up float noise (0.67 + 0.33 + 1.1 = 2.1000000000000005).
+    isa(value, AbstractFloat) && isfinite(value) && (value = round(value; digits=6))
     if isa(value, Integer)
         return string(value)
     elseif isa(value, AbstractFloat) && isfinite(value) && isinteger(value)

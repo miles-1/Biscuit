@@ -17,11 +17,6 @@ const gradingUI = document.getElementById('grading-ui');
 const gradeStep1 = document.getElementById('grade-step-1');
 const gradeStep2 = document.getElementById('grade-step-2');
 const filePicker = document.getElementById('file-picker-modal');
-const existingTmpModal = document.getElementById('existing-tmp-modal');
-const existingTmpMessage = document.getElementById('existing-tmp-message');
-const existingTmpLoadBtn = document.getElementById('existing-tmp-load-btn');
-const existingTmpReplaceBtn = document.getElementById('existing-tmp-replace-btn');
-const existingTmpCancelBtn = document.getElementById('existing-tmp-cancel-btn');
 const input = document.getElementById('student-name-input');
 const assignLeftPane = document.getElementById('assign-left-pane');
 const assignPageWrap = document.getElementById('assign-page-wrap');
@@ -47,9 +42,9 @@ let gradingData = {};
 // navigated away before images finished loading) can detect they are stale and do nothing.
 let scanRenderToken = 0;
 let scanCacheBust = Date.now();
-// True while an extracted `.assn.tmp` session is loaded (grading or verify).
+// True while a .assn is open on the server for grading or Verify Scans.
 let archiveSessionOpen = false;
-// Skip Verify's leave-confirm when Home already asked "Go home without saving?"
+// Set to skip Verify's leave-confirm on the next showSection.
 let skipVerifyLeaveConfirm = false;
 
 function bustScanImageCache() {

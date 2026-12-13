@@ -56,13 +56,13 @@ end
         data = json_parse(String(msg))
         tiff_file = String(get(data, "tiff_file", get(data, "scan_path", "")))
         non_biscuit = get(data, "non_biscuit", false) === true
-        assn_versions_file = String(get(data, "assn_file", ""))
+        assn_file = String(get(data, "assn_file", ""))
         corrections = get(data, "corrections", Dict{String, Any}())
-        
+        rerun_last_batch = get(data, "rerun_last_batch", false) === true
+        guess_remaining_names = get(data, "guess_remaining_names", false) === true
+
         if !is_scan_path(tiff_file)
             throw(ArgumentError("Scan path was provided but could not be found: $tiff_file"))
-        elseif !non_biscuit && !isfile(assn_versions_file)
-            throw(ArgumentError("`assn_versions_file` was provided but could not be found: $assn_versions_file"))
         end
 
         class_csv_file = nothing
@@ -96,6 +96,8 @@ end
         
         try
             if non_biscuit
+                # A Non-Biscuit run writes a brand-new .assn, possibly over the open one.
+                _close_assn_session!()
                 process_non_biscuit_scans(
                     tiff_file;
                     pages_per_student=_required_positive_int(get(data, "pages_per_student", nothing), "Num Pages Per Student"),
@@ -105,28 +107,36 @@ end
                     class_csv_file=class_csv_file,
                 )
             else
+                endswith(lowercase(assn_file), ".assn") && isfile(assn_file) ||
+                    throw(ArgumentError("Could not find the .assn file: $assn_file"))
+                _same_path(STATE["processing_assn_path"], assn_file) &&
+                    throw(ArgumentError("Process Scans is already adding scans to $(basename(assn_file))."))
+                # Verify Scans' Finalize runs this while Verify has the file open; a grading
+                # session on it refuses instead.
+                _release_file_for_processing!(assn_file)
                 # Name guessing uses the class's app-managed name reader, resolved from the
                 # roster inside the archive, so the user never picks a file.
                 namereader_file = nothing
                 if get(data, "guess_names", false) === true
-                    status = archive_roster_status(assn_versions_file)
+                    status = archive_roster_status(assn_file)
                     namereader_file = class_namereader_for_guessing(get(status, "class_name", nothing))
                     namereader_file === nothing && println(
                         "Skipping name guesses: no trained name reader for this assignment's class."
                     )
                 end
-                process_scans(
-                    tiff_file;
-                    assn_versions_file=assn_versions_file,
-                    corrections=corrections,
-                    namereader_file=namereader_file,
-                    output_name=_optional_path(get(data, "new_file_name", nothing)),
-                )
-            end
-            tmp_dir = STATE["temp_archive_dir"]
-            if isa(tmp_dir, AbstractString) && !isdir(tmp_dir)
-                STATE["temp_archive_dir"] = nothing
-                STATE["assn_archive_path"] = nothing
+                STATE["processing_assn_path"] = abspath(assn_file)
+                try
+                    process_scans(
+                        tiff_file;
+                        assn_file=assn_file,
+                        corrections=corrections,
+                        namereader_file=namereader_file,
+                        rerun_last_batch=rerun_last_batch,
+                        guess_remaining_names=guess_remaining_names,
+                    )
+                finally
+                    STATE["processing_assn_path"] = nothing
+                end
             end
             println("Done")
         catch e
@@ -255,8 +265,8 @@ end
     return Dict("status" => "success", "current_dir" => req_dir, "entries" => entries)
 end
 
-# How many pages of a freshly processed .assn Verify Scans would flag, read without unpacking the
-# scans, so the UI can open Verify Scans straight away when something needs fixing.
+# How many pages of the latest batch in a .assn Verify Scans would flag, read without unpacking
+# the scans, so the UI can open Verify Scans straight away when something needs fixing.
 @post "/api/scan_review_count" function(req::HTTP.Request)
     data = Oxygen.json(req)
     assn_file = get(data, "assn_file", "")
@@ -264,16 +274,15 @@ end
         return Dict("status" => "error", "message" => "Could not find .assn archive at: $assn_file")
     end
     try
-        return mktempdir() do dir
-            dest = extract_archive_entry(assn_file, "annotated/scan_results.json", joinpath(dir, "scan_results.json"))
-            dest === nothing && return Dict("status" => "error", "message" => "No scan results in $assn_file")
-            results = json_parsefile(dest)
+        return with_store(assn_file) do store
+            results = read_json(store, "annotated/scan_results.json")
+            results === nothing && return Dict("status" => "error", "message" => "No scan results in $assn_file")
+            results = _latest_batch_results(store, results)
             # Same rule as isVerifyPageComplete in app-verify.js (with no corrections yet).
             needs_review = count(results) do r
                 get(r, "identified", false) !== true || get(r, "anchors_ok", true) === false
             end
-            elements_dest = extract_archive_entry(assn_file, "page_elements.json", joinpath(dir, "page_elements.json"))
-            page_elements = elements_dest === nothing ? Dict() : json_parsefile(elements_dest)
+            page_elements = something(read_json(store, "page_elements.json"), Dict())
             missing_with_questions = count(m -> m.n_questions > 0, _missing_layout_pages(results, page_elements))
             Dict(
                 "status" => "success",
@@ -287,83 +296,81 @@ end
     end
 end
 
+# Open a .assn for grading (or Verify Scans). Nothing is unpacked: routes read from the open store
+# and grading work is written straight back into it by /api/save_grading_data.
 @post "/api/upload_grade_context" function(req::HTTP.Request)
     data = Oxygen.json(req)
     assn_file = get(data, "assn_file", "")
-    use_existing_tmp = get(data, "use_existing_tmp", false)
-    replace_existing_tmp = get(data, "replace_existing_tmp", false)
-    if !isa(use_existing_tmp, Bool)
-        return Dict("status" => "error", "message" => "`use_existing_tmp` must be a boolean when provided.")
-    elseif !isa(replace_existing_tmp, Bool)
-        return Dict("status" => "error", "message" => "`replace_existing_tmp` must be a boolean when provided.")
-    elseif use_existing_tmp && replace_existing_tmp
-        return Dict("status" => "error", "message" => "`use_existing_tmp` and `replace_existing_tmp` cannot both be true.")
-    end
+    ignore_open_elsewhere = get(data, "ignore_open_elsewhere", false) === true
     if !isa(assn_file, AbstractString) || isempty(strip(assn_file))
         return Dict("status" => "error", "message" => "`assn_file` is required and must be a non-empty .assn path.")
     elseif !endswith(lowercase(assn_file), ".assn")
-        return Dict("status" => "error", "message" => "`assn_file` must point to a .assn archive.")
+        return Dict("status" => "error", "message" => "`assn_file` must point to a .assn file.")
     elseif !isfile(assn_file)
-        return Dict("status" => "error", "message" => "Could not find .assn archive at: $assn_file")
+        return Dict("status" => "error", "message" => "Could not find .assn file at: $assn_file")
+    elseif _same_path(STATE["processing_assn_path"], assn_file)
+        return Dict("status" => "error", "message" => "Process Scans is adding scans to this file right now. Try again when it finishes.")
     end
-    prev_archive = STATE["assn_archive_path"]
-    prev_tmp = STATE["temp_archive_dir"]
-    if isa(prev_archive, AbstractString) && isa(prev_tmp, AbstractString) && isdir(prev_tmp) &&
-       abspath(String(prev_archive)) != abspath(String(assn_file))
-        try
-            make_archive_from_dir(prev_tmp, String(prev_archive); rebuild=true)
-        catch
-        end
-        try
-            rm(prev_tmp; recursive=true, force=true)
-        catch
-        end
-        STATE["temp_archive_dir"] = nothing
-        STATE["assn_archive_path"] = nothing
-    end
-    STATE["assn_archive_path"] = assn_file
-    try
-        STATE["temp_archive_dir"] = extract_archive(assn_file; use_existing_tmp=use_existing_tmp)
+    purpose = get(data, "purpose", "grading") == "verify" ? "verify" : "grading"
+    # The current session (if any) stays open until the new file has opened; then
+    # _start_assn_session! closes it.
+    store = try
+        open_store(assn_file)
     catch e
-        if isa(e, ArchiveUtils.ExistingTempArchiveError)
-            if replace_existing_tmp
-                try
-                    rm(e.temp_dir_path; recursive=true, force=true)
-                    STATE["temp_archive_dir"] = extract_archive(assn_file; use_existing_tmp=false)
-                catch inner_e
-                    return Dict("status" => "error", "message" => "Could not replace existing temp archive data: $inner_e")
-                end
-            else
+        msg = e isa OldAssnFormatError ? AssnStore.OLD_FORMAT_MESSAGE : sprint(showerror, e)
+        return Dict("status" => "error", "message" => msg)
+    end
+    keep_open = false
+    try
+        batches = try
+            read_batches(store)
+        catch e
+            return Dict("status" => "error", "message" => e isa ArgumentError ? e.msg : sprint(showerror, e))
+        end
+        if batch_count(batches) == 0
+            return Dict("status" => "error", "message" => "This .assn has no scans yet. Run Process Scans first.")
+        end
+        if !ignore_open_elsewhere
+            other_host = open_elsewhere_host(store)
+            if other_host !== nothing
                 return Dict(
-                    "status" => "confirm_existing_tmp",
-                    "message" => "Data from a previous session was found for this .assn file at $(e.temp_dir_path).\nChoose one option:",
-                    "temp_dir" => e.temp_dir_path,
+                    "status" => "confirm_open_elsewhere",
+                    "message" => "This file appears to be open on $(other_host). Opening it here as well can lose work.",
+                    "host" => other_host,
                 )
             end
-        else
-            return Dict("status" => "error", "message" => "Could not extract .assn archive: $e")
         end
+        saved_grading_data = something(read_json(store, "grading_data.json"), Dict())
+        grading_data = try
+            isempty(saved_grading_data) ? build_grading_data_from_store(store) : saved_grading_data
+        catch e
+            return Dict("status" => "error", "message" => "Could not build grading data: $e")
+        end
+        roster_status = try
+            store_roster_status(store)
+        catch
+            nothing
+        end
+        _start_assn_session!(store, assn_file; purpose)
+        keep_open = true
+        return Dict(
+            "status" => "success",
+            "grading_data" => grading_data,
+            "roster_status" => roster_status,
+            "assn_file" => String(assn_file),
+            "sync_note" => sync_folder_note(assn_file),
+        )
+    finally
+        keep_open || close(store)
     end
-    saved_grading_data = _read_file_from_temp("grading_data.json"; give_default=true)
-    grading_data = try
-        isempty(saved_grading_data) ? _build_grading_data_from_archive() : saved_grading_data
-    catch e
-        return Dict("status" => "error", "message" => "Could not build grading data: $e")
-    end
-    roster_status = try
-        roster_sync_status(find_roster_csv_path(String(STATE["temp_archive_dir"])))
-    catch
-        nothing
-    end
-    return Dict("status" => "success", "grading_data" => grading_data, "roster_status" => roster_status)
 end
 
 @get "/api/get_students" function(req::HTTP.Request)
-    if isnothing(STATE["temp_archive_dir"])
+    if isnothing(_session_store())
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     roster = try
-        _read_roster_from_temp(; give_default=true)
+        _read_session_roster(; give_default=true)
     catch e
         return Dict("status" => "error", "message" => "Failed to read class roster CSV: $e")
     end
@@ -383,44 +390,49 @@ end
 end
 
 @get "/api/get_master_json" function(req::HTTP.Request)
-    if isnothing(STATE["temp_archive_dir"])
+    if isnothing(_session_store())
         return Dict("status" => "error", "message" => "No archive loaded")
     end
-    return Dict("master" => _read_file_from_temp("master.json"))
+    return Dict("master" => _read_from_store("master.json"))
 end
 
 @get "/api/get_scan_results" function(req::HTTP.Request)
-    if isnothing(STATE["temp_archive_dir"])
+    if isnothing(_session_store())
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     try
-        results = _read_file_from_temp("annotated/scan_results.json")
-        return Dict("status" => "success", "scan_results" => results)
+        store = _require_session_store()
+        results = _read_from_store(store, "annotated/scan_results.json")
+        latest = latest_batch(read_batches(store))
+        batch = latest === nothing ? nothing : get(latest, "batch", nothing)
+        latest_ids = latest === nothing ? Set{String}() : Set(string(i) for i in get(latest, "assn_ids", Any[]))
+        # Verify Scans shows only the latest batch; assns from earlier batches can't be used again.
+        processed = _read_from_store(store, "processed_assn_data.json"; give_default=true)
+        taken = sort!([parse(Int64, k) for k in keys(processed) if !(k in latest_ids) && tryparse(Int64, k) !== nothing])
+        return Dict(
+            "status" => "success",
+            "scan_results" => _latest_batch_results(store, results),
+            "batch" => batch,
+            "taken_assn_ids" => taken,
+        )
     catch e
         return Dict("status" => "error", "message" => "Could not read scan results: $e")
     end
 end
 
 @get "/api/annotated_image/{dir}/{file}" function(req::HTTP.Request, dir::String, file::String)
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(temp_dir)
+    store = _session_store()
+    if isnothing(store)
         return HTTP.Response(400, "Assignment archive is not configured.")
-    end
-    if !isdir(temp_dir)
-        return HTTP.Response(404, "Temporary archive directory not found.")
     end
     if !occursin(r"^[a-zA-Z0-9_]+$", dir) || !occursin(r"^[a-zA-Z0-9_\.]+$", file)
         return HTTP.Response(400, "Invalid path parameters.")
     end
-    page_file = joinpath(temp_dir, "annotated", dir, file)
-    if !isfile(page_file)
+    bytes = read_file(store, "annotated/$dir/$file")
+    if bytes === nothing
         return HTTP.Response(404, "Annotated image not found: $dir/$file")
     end
-    return HTTP.Response(200, [
-        "Content-Type" => "image/png",
-        "Cache-Control" => "no-store, no-cache, must-revalidate",
-        "Pragma" => "no-cache",
-    ], read(page_file))
+    return HTTP.Response(200, _PNG_HEADERS, bytes)
 end
 
 # Annotated scans are stored as one PNG per page, named by page number (e.g.
@@ -428,22 +440,18 @@ end
 # how many pages an assn has and which are missing from the scan, then requests the rest
 # individually via the endpoint below.
 @get "/api/annotated_page_count/{assn_id}" function(req::HTTP.Request, assn_id::String)
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(temp_dir)
+    store = _session_store()
+    if isnothing(store)
         return HTTP.Response(400, "Assignment archive is not configured.")
-    end
-    if !isdir(temp_dir)
-        return HTTP.Response(404, "Temporary archive directory not found.")
     end
     if !occursin(r"^\d+$", assn_id)
         return HTTP.Response(400, "Invalid assn id: $assn_id")
     end
-    test_dir = joinpath(temp_dir, "annotated", "assn_$assn_id")
-    if !isdir(test_dir)
+    scanned = _store_scanned_pages(store, assn_id)
+    if isempty(scanned)
         return HTTP.Response(404, "Annotated scan not found for assn $assn_id")
     end
-    scanned = ProcessScans.annotated_scanned_pages(test_dir)
-    layout = _layout_page_question_counts(_read_file_from_temp("page_elements.json"; give_default=true), assn_id)
+    layout = _layout_page_question_counts(_read_from_store(store, "page_elements.json"; give_default=true), assn_id)
     num_pages = max(isempty(scanned) ? 0 : maximum(scanned), isempty(layout) ? 0 : maximum(keys(layout)))
     missing_pages = setdiff(1:num_pages, scanned)
     return Dict("num_pages" => num_pages, "missing_pages" => missing_pages)
@@ -452,11 +460,11 @@ end
 # Pages and question counts of every assignment version, so Verify Scans can tell which pages
 # will be missing once its pending corrections are applied.
 @get "/api/assn_page_layout" function(req::HTTP.Request)
-    if isnothing(STATE["temp_archive_dir"])
+    if isnothing(_session_store())
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     try
-        page_elements = _read_file_from_temp("page_elements.json"; give_default=true)
+        page_elements = _read_from_store("page_elements.json"; give_default=true)
         layout = Dict(
             assn_id => Dict(string(p) => n for (p, n) in _layout_page_question_counts(page_elements, assn_id))
             for assn_id in keys(page_elements)
@@ -468,129 +476,125 @@ end
 end
 
 @get "/api/annotated_page_png/{assn_id}/{page}" function(req::HTTP.Request, assn_id::String, page::String)
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(temp_dir)
+    store = _session_store()
+    if isnothing(store)
         return HTTP.Response(400, "Assignment archive is not configured.")
     end
-    if !isdir(temp_dir)
-        return HTTP.Response(404, "Temporary archive directory not found.")
+    if !occursin(r"^\d+$", assn_id)
+        return HTTP.Response(400, "Invalid assn id: $assn_id")
     end
     page_num = tryparse(Int, page)
     if isnothing(page_num) || page_num < 1
         return HTTP.Response(400, "Invalid page number: $page")
     end
-    page_file = joinpath(temp_dir, "annotated", "assn_$assn_id", string(lpad(page_num, 4, '0'), ".png"))
-    if !isfile(page_file)
+    bytes = read_file(store, "annotated/assn_$assn_id/$(lpad(page_num, 4, '0')).png")
+    if bytes === nothing
         return HTTP.Response(404, "Annotated page $page_num not found for assn $assn_id")
     end
-    return HTTP.Response(200, [
-        "Content-Type" => "image/png",
-        "Cache-Control" => "no-store, no-cache, must-revalidate",
-        "Pragma" => "no-cache",
-    ], read(page_file))
+    return HTTP.Response(200, _PNG_HEADERS, bytes)
 end
 
 # Kept out of grading_data.json because the client re-sends that whole file on every save.
+# Cached in the store as answer_svgs.json.
 @get "/api/answer_svgs" function(req::HTTP.Request)
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(temp_dir)
+    store = _session_store()
+    if isnothing(store)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
-    cache_file = joinpath(temp_dir, "answer_svgs.json")
     try
-        processed_ids = Set(String.(collect(keys(_read_file_from_temp("processed_assn_data.json")))))
-        is_current = isfile(cache_file) &&
-            processed_ids ⊆ Set(String.(get(json_parsefile(cache_file), "assn_ids", String[])))
+        processed_ids = Set(String.(collect(keys(_read_from_store(store, "processed_assn_data.json")))))
+        cached = read_file(store, "answer_svgs.json")
+        is_current = cached !== nothing &&
+            processed_ids ⊆ Set(String.(get(json_parse(cached), "assn_ids", String[])))
         if !is_current
-            answer_svgs = _build_answer_svgs_from_archive()
-            open(cache_file, "w") do f
-                json_print(f, answer_svgs)
-            end
+            cached = Vector{UInt8}(codeunits(json_string(_build_answer_svgs_from_store(store))))
+            write_file!(store, "answer_svgs.json", cached)
         end
-        return HTTP.Response(200, ["Content-Type" => "application/json"], read(cache_file))
+        return HTTP.Response(200, ["Content-Type" => "application/json"], cached)
     catch e
         return Dict("status" => "error", "message" => "Could not render correct answers:\n$(sprint(showerror, e))")
     end
 end
 
+# Auto-save target: the grading UI posts the whole of gradingData here a moment after each change
+# (and with navigator.sendBeacon when the page unloads, which may send it as text/plain). The
+# `assn_file` query parameter must name the open file, so a late save from a previous session can
+# never land in a different .assn.
 @post "/api/save_grading_data" function(req::HTTP.Request)
-    grading_data = Oxygen.json(req)
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(temp_dir)
+    store = _session_store()
+    if isnothing(store)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
-    try
-        output_file = joinpath(temp_dir, "grading_data.json")
-        open(output_file, "w") do f
-            json_print(f, grading_data)
-        end
-    catch e
-        return Dict("status" => "error", "message" => "Failed to save work to archive: $e")
+    query = HTTP.URIs.queryparams(HTTP.URI(req.target))
+    target = get(query, "assn_file", nothing)
+    if target !== nothing && !_same_path(target, STATE["assn_archive_path"])
+        return Dict("status" => "error", "message" => "That grading session is no longer open.")
     end
+    body = req.body
+    parsed = try
+        JSON3.read(body)
+    catch e
+        return Dict("status" => "error", "message" => "Grading data is not valid JSON: $(sprint(showerror, e))")
+    end
+    if !(parsed isa AbstractDict)
+        return Dict("status" => "error", "message" => "Grading data must be a JSON object.")
+    end
+    try
+        write_file!(store, "grading_data.json", body)
+    catch e
+        return Dict("status" => "error", "message" => "Failed to save work to the .assn file: $(sprint(showerror, e))")
+    end
+    # The page is unloading (sendBeacon): save, then let go of the file in the same request.
+    get(query, "close", "") == "1" && _close_assn_session!()
     return Dict("status" => "success")
 end
 
-# Recompress the unpacked temp dir back over its source .assn archive. Triggered by "Save Work" (in
-# addition to the lightweight grading_data.json commit above) and mirrored by the atexit handler.
-@post "/api/save_archive" function(req::HTTP.Request)
-    archive_path = STATE["assn_archive_path"]
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(archive_path) || isnothing(temp_dir)
+# Feedback templates saved in another .assn (e.g. an earlier batch of the same assignment).
+# `same_master` tells the client whether question ids line up.
+@post "/api/read_feedback_templates" function(req::HTTP.Request)
+    data = Oxygen.json(req)
+    assn_file = get(data, "assn_file", "")
+    store = _session_store()
+    if isnothing(store)
         return Dict("status" => "error", "message" => "No archive loaded")
+    elseif !isa(assn_file, AbstractString) || !endswith(lowercase(assn_file), ".assn") || !isfile(assn_file)
+        return Dict("status" => "error", "message" => "Select an existing .assn file.")
     end
     try
-        make_archive_from_dir(temp_dir, archive_path; rebuild=true)
-    catch e
-        return Dict("status" => "error", "message" => "Failed to save work to .assn archive: $e")
-    end
-    return Dict("status" => "success")
-end
-
-# Drop the unpacked temp dir without repacking. Used when verification finishes (process_scans
-# already rewrote the .assn archive) so `.assn.tmp` is not left behind.
-@post "/api/clear_archive_context" function(req::HTTP.Request)
-    temp_dir = STATE["temp_archive_dir"]
-    if isa(temp_dir, String) && isdir(temp_dir)
-        try
-            rm(temp_dir; force=true, recursive=true)
-        catch e
-            return Dict("status" => "error", "message" => "Failed to remove temp archive directory: $e")
+        return with_store(assn_file) do other
+            gd = read_json(other, "grading_data.json")
+            if isnothing(gd)
+                return Dict("status" => "error", "message" => "That .assn has no saved grading work, so it has no feedback templates.")
+            end
+            templates = get(gd, "feedback-templates", Dict())
+            isa(templates, AbstractDict) || (templates = Dict())
+            other_master = read_json(other, "master.json")
+            current_master = read_json(store, "master.json")
+            same_master = !isnothing(other_master) && !isnothing(current_master) && other_master == current_master
+            return Dict("status" => "success", "templates" => templates, "same_master" => same_master)
         end
+    catch e
+        msg = e isa OldAssnFormatError ? AssnStore.OLD_FORMAT_MESSAGE : sprint(showerror, e)
+        return Dict("status" => "error", "message" => "Could not read templates: $msg")
     end
-    STATE["temp_archive_dir"] = nothing
-    STATE["assn_archive_path"] = nothing
-    return Dict("status" => "success")
 end
 
-# Save grading work, repack `.assn`, and clear the temp dir (used when returning Home from grading).
+# Close the open .assn (used when leaving grading or Verify Scans). Work is already saved, so
+# this only releases the open_by mark and the file.
 @post "/api/close_grading_session" function(req::HTTP.Request)
-    archive_path = STATE["assn_archive_path"]
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(archive_path) || isnothing(temp_dir)
-        STATE["temp_archive_dir"] = nothing
-        STATE["assn_archive_path"] = nothing
-        return Dict("status" => "success", "message" => "No grading session was open.")
+    # With `assn_file` (sent when the page unloads), close only if that file is still the open one.
+    target = get(HTTP.URIs.queryparams(HTTP.URI(req.target)), "assn_file", nothing)
+    if target !== nothing && !_same_path(target, STATE["assn_archive_path"])
+        return Dict("status" => "success", "message" => "That file is no longer open.")
     end
-    try
-        make_archive_from_dir(temp_dir, archive_path; rebuild=true)
-    catch e
-        return Dict("status" => "error", "message" => "Failed to save work to .assn archive: $e")
-    end
-    try
-        rm(temp_dir; force=true, recursive=true)
-    catch e
-        return Dict("status" => "error", "message" => "Saved archive, but failed to remove temp directory: $e")
-    end
-    STATE["temp_archive_dir"] = nothing
-    STATE["assn_archive_path"] = nothing
-    return Dict("status" => "success")
+    was_open = !isnothing(_session_store())
+    _close_assn_session!()
+    return Dict("status" => "success", "message" => was_open ? "Closed." : "No grading session was open.")
 end
 
-# Detach the extracted `.assn.tmp` without packing or deleting it. Home uses this
-# so "Go home without saving?" leaves the temp folder for a later resume prompt.
-@post "/api/abandon_archive_session" function(req::HTTP.Request)
-    STATE["temp_archive_dir"] = nothing
-    STATE["assn_archive_path"] = nothing
+# Same as close_grading_session; Verify Scans calls it when it is done with a file.
+@post "/api/clear_archive_context" function(req::HTTP.Request)
+    _close_assn_session!()
     return Dict("status" => "success")
 end
 
@@ -650,18 +654,17 @@ end
 
 # Export detailed + simplified score CSVs next to the loaded .assn archive.
 @post "/api/export_csv" function(req::HTTP.Request)
-    temp_dir = STATE["temp_archive_dir"]
     archive_path = STATE["assn_archive_path"]
-    if isnothing(temp_dir) || isnothing(archive_path)
+    if isnothing(_session_store()) || isnothing(archive_path)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     try
-        grading_data = _read_file_from_temp("grading_data.json"; give_default=true)
-        master = _read_file_from_temp("master.json")
+        grading_data = _read_from_store("grading_data.json"; give_default=true)
+        master = _read_from_store("master.json")
         students_table = nothing
         class_name = nothing
         try
-            r = _read_roster_from_temp(; give_default=true)
+            r = _read_session_roster(; give_default=true)
             if r !== nothing
                 students_table = r.table
                 class_name = r.class_name
@@ -699,11 +702,11 @@ end
 
 # Every saved feedback that would fail to evaluate in feedback.typ, so export can point at them.
 @post "/api/check_feedback" function(req::HTTP.Request)
-    if isnothing(STATE["temp_archive_dir"])
+    if isnothing(_session_store())
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     try
-        grading_data = _read_file_from_temp("grading_data.json"; give_default=true)
+        grading_data = _read_from_store("grading_data.json"; give_default=true)
         entries = Tuple{String,String,String}[]  # (assn_id, question_id, feedback)
         for (assn_key, entry) in pairs(grading_data)
             string(assn_key) == "feedback-templates" && continue
@@ -732,28 +735,31 @@ end
     end
 end
 
-# Compile per-student feedback PDFs next to the loaded .assn archive (outside the temp dir).
+# Compile per-student feedback PDFs next to the loaded .assn. Typst needs real files, so the
+# grading data and annotated scans are written to a scratch folder first.
 @post "/api/export_feedback" function(req::HTTP.Request)
-    temp_dir = STATE["temp_archive_dir"]
+    store = _session_store()
     archive_path = STATE["assn_archive_path"]
-    if isnothing(temp_dir) || isnothing(archive_path)
+    if isnothing(store) || isnothing(archive_path)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
-    grading_data_file = joinpath(temp_dir, "grading_data.json")
-    annotated_scan_folder = joinpath(temp_dir, "annotated")
-    if !isfile(grading_data_file)
-        return Dict("status" => "error", "message" => "Missing grading_data.json; save grading work first.")
+    if !has_file(store, "grading_data.json")
+        return Dict("status" => "error", "message" => "Missing grading_data.json; grade at least one question first.")
     end
-    if !isdir(annotated_scan_folder)
+    if isempty(list_files(store; prefix="annotated/"))
         return Dict("status" => "error", "message" => "Missing annotated scans folder.")
     end
     output_dir = joinpath(dirname(archive_path), first(splitext(basename(archive_path))) * "_feedback")
     try
-        compile_feedback_bundle(;
-            grading_data_file,
-            annotated_scan_folder,
-            output_dir,
-        )
+        mktempdir() do work_dir
+            export_files(store, work_dir; prefix="grading_data.json")
+            export_files(store, work_dir; prefix="annotated/")
+            compile_feedback_bundle(;
+                grading_data_file=joinpath(work_dir, "grading_data.json"),
+                annotated_scan_folder=joinpath(work_dir, "annotated"),
+                output_dir,
+            )
+        end
         return Dict("status" => "success", "output_dir" => output_dir)
     catch e
         return Dict("status" => "error", "message" => "Failed to export feedback PDFs: $e")
@@ -763,22 +769,20 @@ end
 # Label the archive's saved name crops with the names grading settled on, then merge them
 # into the class's app-managed training store.
 @post "/api/export_name_training_data" function(req::HTTP.Request)
-    temp_dir = STATE["temp_archive_dir"]
+    store = _session_store()
     archive_path = STATE["assn_archive_path"]
-    if isnothing(temp_dir) || isnothing(archive_path)
+    if isnothing(store) || isnothing(archive_path)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
-    processed_file = joinpath(temp_dir, "processed_assn_data.json")
-    grading_data_file = joinpath(temp_dir, "grading_data.json")
-    if !isfile(processed_file)
+    if !has_file(store, "processed_assn_data.json")
         return Dict("status" => "error", "message" => "Missing processed_assn_data.json.")
     end
-    if !isfile(grading_data_file)
-        return Dict("status" => "error", "message" => "Missing grading_data.json; save grading work first.")
+    if !has_file(store, "grading_data.json")
+        return Dict("status" => "error", "message" => "Missing grading_data.json; grade at least one question first.")
     end
     class_name = nothing
     try
-        roster = _read_roster_from_temp(; give_default=true)
+        roster = _read_session_roster(; give_default=true)
         roster === nothing || (class_name = roster.class_name)
     catch
         # Handled as a missing class name below.
@@ -789,15 +793,26 @@ end
             "message" => "This archive has no class roster CSV, so name training data has nowhere to go.",
         )
     end
-    annotated_scan_folder = joinpath(temp_dir, "annotated")
     try
-        result = export_name_training_data(;
-            processed_assn_data_file=processed_file,
-            grading_data_file=grading_data_file,
-            archive_dir=String(temp_dir),
-            class_name=class_name,
-            annotated_scan_folder=isdir(annotated_scan_folder) ? annotated_scan_folder : nothing,
-        )
+        result = mktempdir() do work_dir
+            export_files(store, work_dir; prefix="processed_assn_data.json")
+            export_files(store, work_dir; prefix="grading_data.json")
+            has_crops = !isempty(list_files(store; prefix="name_crops/"))
+            if has_crops
+                export_files(store, work_dir; prefix="name_crops/")
+            else
+                # Older files have no saved crops; the name table is cut from the annotated scans.
+                export_files(store, work_dir; prefix="annotated/")
+            end
+            annotated_scan_folder = joinpath(work_dir, "annotated")
+            export_name_training_data(;
+                processed_assn_data_file=joinpath(work_dir, "processed_assn_data.json"),
+                grading_data_file=joinpath(work_dir, "grading_data.json"),
+                archive_dir=work_dir,
+                class_name=class_name,
+                annotated_scan_folder=isdir(annotated_scan_folder) ? annotated_scan_folder : nothing,
+            )
+        end
         result === nothing && return Dict("status" => "success", "exported" => false)
         return Dict(
             "status" => "success",
@@ -891,7 +906,20 @@ end
     end
 end
 
-# Class + name-reader context for a .assnversions / .assn path, used to offer name guessing
+# Batches and assns in a .assn, for the Create Assignment and Process Scans screens: whether a
+# name would overwrite a file, and which batch a run will add.
+@post "/api/assn_status" function(req::HTTP.Request)
+    data = Oxygen.json(req)
+    path = _optional_path(get(data, "assn_file", nothing))
+    if path === nothing || !endswith(lowercase(path), ".assn")
+        return Dict("status" => "error", "message" => "`assn_file` must be a .assn path.")
+    end
+    out = assn_status(path)
+    out["status"] = "success"
+    return out
+end
+
+# Class + name-reader context for a .assn path, used to offer name guessing
 # and to flag a roster that has drifted from the app's copy.
 @post "/api/archive_class_info" function(req::HTTP.Request)
     data = Oxygen.json(req)
@@ -910,12 +938,12 @@ end
         status["namereader_path"] = namereader
         return status
     catch e
-        return Dict("status" => "error", "message" => "Could not read the archive's class roster: $e")
+        msg = e isa OldAssnFormatError ? AssnStore.OLD_FORMAT_MESSAGE : sprint(showerror, e)
+        return Dict("status" => "error", "message" => "Could not read the archive's class roster: $msg")
     end
 end
 
-# Replace the roster inside a .assnversions / .assn with the app's copy. The archive has to be
-# repacked, so grading uses the open-archive route below instead.
+# Replace the roster inside a .assn with the app's copy.
 @post "/api/archive_apply_app_roster" function(req::HTTP.Request)
     data = Oxygen.json(req)
     archive_file = _optional_path(get(data, "archive_file", nothing))
@@ -924,36 +952,29 @@ end
     elseif !isfile(archive_file)
         return Dict("status" => "error", "message" => "Could not find archive at: $archive_file")
     end
-    open_archive = STATE["assn_archive_path"]
-    if isa(open_archive, AbstractString) && abspath(String(open_archive)) == abspath(archive_file)
-        return Dict(
-            "status" => "error",
-            "message" => "That archive is open for grading; close it before updating its roster.",
-        )
-    end
     try
-        status = with_archive_dir(String(archive_file)) do archive_dir
-            result = apply_app_roster_to_dir(archive_dir)
-            make_archive_from_dir(archive_dir, String(archive_file); rebuild=true)
-            result
+        status = if _same_path(STATE["assn_archive_path"], archive_file) && !isnothing(_session_store())
+            apply_app_roster_to_store!(_session_store())
+        else
+            with_store(apply_app_roster_to_store!, archive_file)
         end
         status["status"] = "success"
         status["differs"] = false
         return status
     catch e
-        return Dict("status" => "error", "message" => "Could not update the archive's roster: $e")
+        msg = e isa OldAssnFormatError ? AssnStore.OLD_FORMAT_MESSAGE : sprint(showerror, e)
+        return Dict("status" => "error", "message" => "Could not update the archive's roster: $msg")
     end
 end
 
-# Patch the roster in the unpacked archive currently open for grading. It is folded back into
-# the .assn the same way the rest of the grading work is.
+# Patch the roster in the .assn currently open for grading.
 @post "/api/open_archive_apply_app_roster" function(req::HTTP.Request)
-    temp_dir = STATE["temp_archive_dir"]
-    if isnothing(temp_dir)
+    store = _session_store()
+    if isnothing(store)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     try
-        status = apply_app_roster_to_dir(String(temp_dir))
+        status = apply_app_roster_to_store!(store)
         status["status"] = "success"
         status["differs"] = false
         return status
@@ -989,9 +1010,9 @@ end
     has_student_email = false
     roster_present = false
     class_name = nothing
-    if !isnothing(STATE["temp_archive_dir"])
+    if !isnothing(_session_store())
         try
-            roster = _read_roster_from_temp(; give_default=true)
+            roster = _read_session_roster(; give_default=true)
             if roster !== nothing
                 roster_present = true
                 class_name = roster.class_name
@@ -1021,10 +1042,9 @@ end
 end
 
 function _drive_upload_context(feedback_dir::AbstractString)
-    temp_dir = STATE["temp_archive_dir"]
     archive_path = STATE["assn_archive_path"]
     token_path = google_drive_token_path()
-    if isnothing(temp_dir) || isnothing(archive_path)
+    if isnothing(_session_store()) || isnothing(archive_path)
         return Dict("status" => "error", "message" => "No archive loaded")
     end
     if isempty(feedback_dir)
@@ -1040,7 +1060,7 @@ function _drive_upload_context(feedback_dir::AbstractString)
         )
     end
     master = try
-        _read_file_from_temp("master.json")
+        _read_from_store("master.json")
     catch e
         return Dict("status" => "error", "message" => "Could not read master.json: $e")
     end
@@ -1052,7 +1072,7 @@ function _drive_upload_context(feedback_dir::AbstractString)
         )
     end
     roster = try
-        _read_roster_from_temp(; give_default=true)
+        _read_session_roster(; give_default=true)
     catch e
         return Dict("status" => "error", "message" => "Failed to read class roster CSV: $e")
     end

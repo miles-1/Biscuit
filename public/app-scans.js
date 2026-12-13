@@ -54,6 +54,35 @@ function missingPagePlaceholder(page) {
 }
 
 window.addEventListener('resize', repositionGradeQLine);
+// Zooming and dragging the pane divider resize the pages without a window resize.
+new ResizeObserver(repositionGradeQLine).observe(gradePageWrap);
+
+initScanZoom(gradeLeftPane, gradePageWrap);
+initScanZoom(assignLeftPane, assignPageWrap);
+
+// Pane scroll that shows the current question line the way loading the question does.
+function gradeQuestionScrollTop(target = gradeQLineTarget) {
+    if (!target || !target.item.isConnected) return null;
+    const offset = questionOffsetInPage(target);
+    if (offset === null) return null;
+    return Math.max(0, target.item.offsetTop + offset - 100);
+}
+
+// "Question" button: back to the current question's line, at any zoom.
+function scrollGradeToQuestion() {
+    const top = gradeQuestionScrollTop();
+    if (top !== null) gradeLeftPane.scrollTop = top;
+    focusNavSentinel('grade-focus-sentinel');
+}
+
+// "Start" button: back to the top of the scan.
+function scrollGradeToStart() {
+    gradeLeftPane.scrollTo({ top: 0, left: 0 });
+    focusNavSentinel('grade-focus-sentinel');
+}
+
+// The scan last shown in each pane; zoom resets when a different assn, page or question is shown.
+const lastScanShown = { assign: null, grade: null };
 
 // Build the order in which pages are requested/rendered, fanning outward from the target page:
 // target, target+1, target-1, target+2, target-2, ... clamped to [1, numPages]. For the assign
@@ -82,6 +111,13 @@ async function setAssnScan(assnId, targetPage, qHeight, isAssignName, qFrac) {
     const leftPane = isAssignName ? assignLeftPane : gradeLeftPane;
     const qLine = isAssignName ? null : gradeQLine;
     const myToken = ++scanRenderToken;
+
+    const scanKey = JSON.stringify([assnId, targetPage, qHeight, qFrac]);
+    const paneKind = isAssignName ? 'assign' : 'grade';
+    if (lastScanShown[paneKind] !== scanKey) {
+        lastScanShown[paneKind] = scanKey;
+        resetScanZoom(leftPane, pageWrap);
+    }
 
     loadingEl.classList.remove('hidden');
     pageWrap.classList.add('hidden');
@@ -144,7 +180,7 @@ async function setAssnScan(assnId, targetPage, qHeight, isAssignName, qFrac) {
             qLine.style.top = `${yInWrap - Q_LINE_OFFSET_PX}px`;
             qLine.classList.remove('hidden');
         }
-        leftPane.scrollTop = Math.max(0, yInWrap - 100);
+        leftPane.scrollTop = gradeQuestionScrollTop(lineTarget);
     };
 
     // A page's height is unknown until its image loads, and only pages stacked ABOVE the target

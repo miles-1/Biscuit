@@ -82,11 +82,27 @@ function renderClassesTable(classes) {
             cls.has_namereader ? 'Yes' : 'No',
             formatLastEdited(cls.last_edited),
         ];
-        for (const text of cells) {
+        const nameReaderCol = 4;
+        cells.forEach((text, i) => {
             const td = document.createElement('td');
             td.textContent = text;
+            if (i === 0) td.className = 'classes-name-cell';
+            if (i === nameReaderCol) {
+                td.className = 'classes-row-actions classes-namereader-cell';
+                const nrBtn = document.createElement('button');
+                nrBtn.type = 'button';
+                nrBtn.textContent = cls.has_namereader ? 'Name Reader…' : 'Train…';
+                nrBtn.title = cls.has_namereader
+                    ? 'Fine-tune or retrain the name reader for this class'
+                    : 'Train a name reader for this class';
+                nrBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    openNameReaderForClass(name);
+                });
+                td.append(' ', nrBtn);
+            }
             tr.appendChild(td);
-        }
+        });
 
         const actions = document.createElement('td');
         actions.className = 'classes-row-actions';
@@ -269,23 +285,11 @@ function visibleWorkspaceId() {
     return null;
 }
 
-async function abandonArchiveSession() {
-    try {
-        await fetch('/api/abandon_archive_session', { method: 'POST' });
-    } catch (e) {
-        /* session is still detached on the client */
-    }
-    archiveSessionOpen = false;
-    gradingData = {};
-    if (typeof resetVerifySessionState === 'function') resetVerifySessionState();
-}
-
 async function goHome() {
     const current = visibleWorkspaceId();
     if (current === 'main-menu') return;
 
-    const tmpOpen = !!archiveSessionOpen || current === 'grading-ui' || current === 'verify-sec';
-    if (tmpOpen || (current === 'builder-sec' && builderHasUnsavedChanges())) {
+    if (current === 'builder-sec' && builderHasUnsavedChanges()) {
         const ok = await showConfirmModal({
             title: 'Leave without saving?',
             message: 'Go home without saving?',
@@ -293,15 +297,40 @@ async function goHome() {
             cancelLabel: 'Cancel',
         });
         if (!ok) return;
-        if (tmpOpen) {
-            skipVerifyLeaveConfirm = current === 'verify-sec';
-            await abandonArchiveSession();
-        }
-        showSection('main-menu');
-        return;
     }
-
+    // Grading work is already in the .assn; wait for the last save, then close the file. Verify
+    // Scans closes its file through its own leave check in showSection.
+    if (current !== 'verify-sec' && (archiveSessionOpen || current === 'grading-ui')) {
+        if (!(await closeGradingSession())) return;
+        gradingData = {};
+    }
     showSection('main-menu');
+}
+
+// Name Recognition is reached from a class's row in the classes modal; its Back button returns
+// here, to home with the modal open.
+async function openNameReaderForClass(className) {
+    const current = visibleWorkspaceId();
+    const modal = document.getElementById('classes-modal');
+    if (modal) modal.classList.add('hidden');
+    if (current !== 'namereader-sec') {
+        if (current !== 'main-menu') {
+            await goHome();
+            if (visibleWorkspaceId() !== 'main-menu') return;
+        }
+        showSection('namereader-sec');
+    }
+    await refreshClassSelect();
+    const select = document.getElementById('nr-class-select');
+    if (select && [...select.options].some((o) => o.value === className)) {
+        select.value = className;
+    }
+    refreshNameReaderClassInfo();
+}
+
+async function leaveNameReader() {
+    await goHome();
+    if (visibleWorkspaceId() === 'main-menu') openClassesModal();
 }
 
 function initClassesAndHelpModals() {

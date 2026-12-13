@@ -6,6 +6,8 @@ let verifyFlip180 = false;
 let verifyDirtyBaseline = null;
 // assn id -> { page: number of questions } for every assignment version in the archive.
 let verifyPageLayout = {};
+// Assn ids scanned in earlier batches of this file; their pages can't be added again.
+let verifyTakenAssnIds = new Set();
 
 // Processing needs at least 6 anchors for a page's perspective fit.
 const VERIFY_MIN_ANCHORS = 6;
@@ -14,6 +16,7 @@ function resetVerifySessionState() {
     verifyScanResults = [];
     verifyCorrections = {};
     verifyPageLayout = {};
+    verifyTakenAssnIds = new Set();
     verifyAnchors = [];
     verifyFlip180 = false;
     verifyDirtyBaseline = null;
@@ -58,14 +61,9 @@ function confirmLeaveVerifyScans() {
     return true;
 }
 
-// Process Scans writes `{dir}/{new name}.assn`, falling back to the .assnversions stem.
+// Process Scans adds each batch into the .assn chosen there; Verify works on its latest batch.
 function processedAssnPath() {
-    const versionsPath = document.getElementById('proc-assnversions-path').value;
-    const newName = document.getElementById('proc-new-name').value.trim();
-    const parts = splitPath(versionsPath);
-    const dir = parts.dir && parts.dir !== "." ? parts.dir : ".";
-    const stem = newName || stripExtension(parts.file, ".assnversions");
-    return !stem ? "" : (dir === "." ? `${stem}.assn` : `${dir}/${stem}.assn`);
+    return document.getElementById('proc-assn-path').value.trim();
 }
 
 // After processing: go straight to Verify Scans when pages need fixing, otherwise just offer it.
@@ -102,12 +100,13 @@ async function startVerifyScans() {
     }
 
     try {
+        if (autosaveState.path && !(await closeGradingSession())) return false;
         const res = await fetch('/api/upload_grade_context', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            // We just ran or intend to verify the fresh .assn archive.
-            // Any existing tmp data is out-of-date since processScans overrides the .assn file.
-            body: JSON.stringify({ assn_file: assnPath, replace_existing_tmp: true })
+            // Verify only reads the freshly processed .assn (Finalize rewrites it), so another
+            // computer having it open is not a reason to stop here.
+            body: JSON.stringify({ assn_file: assnPath, ignore_open_elsewhere: true, purpose: 'verify' })
         });
         const data = await res.json();
         
@@ -125,6 +124,7 @@ async function startVerifyScans() {
         }
 
         verifyScanResults = scanData.scan_results || [];
+        verifyTakenAssnIds = new Set((scanData.taken_assn_ids || []).map(Number));
         verifyCorrections = {};
         verifyAnchors = [];
         verifyFlip180 = false;
@@ -360,6 +360,9 @@ function unidentifiedStatusText(page) {
     if (err === "unknown_page") {
         return `Unidentified (assn ${assnId} page ${pageNum} does not exist)`;
     }
+    if (err === "assn_in_earlier_batch") {
+        return `Unidentified (assn ${assnId} was scanned in an earlier batch)`;
+    }
     if (err === "duplicate") {
         return `Unidentified (duplicate of pages ${formatPageList(page.duplicate_ppages)} as assn ${assnId} page ${pageNum})`;
     }
@@ -391,6 +394,12 @@ function deleteVerifyPage() {
     renderVerifyPage();
 }
 
+// Zooming the scan (app-panes.js); it resets when another page is shown.
+const verifyLeftPane = document.getElementById('verify-left-pane');
+const verifyPageWrap = document.getElementById('verify-page-wrap');
+initScanZoom(verifyLeftPane, verifyPageWrap);
+let verifyZoomPageKey = null;
+
 function renderVerifyPage() {
     const loading = document.getElementById('verify-loading');
     const img = document.getElementById('verify-img');
@@ -415,6 +424,12 @@ function renderVerifyPage() {
         return;
     }
     const page = verifyScanResults[currentVerifyIndex];
+
+    const zoomPageKey = `${page.ppage_indx}|${page.image_path}`;
+    if (zoomPageKey !== verifyZoomPageKey) {
+        verifyZoomPageKey = zoomPageKey;
+        resetScanZoom(verifyLeftPane, verifyPageWrap);
+    }
 
     loading.classList.remove('hidden');
     img.classList.add('hidden');
@@ -543,13 +558,15 @@ function drawVerifyAnchors() {
     });
 }
 
-// Window resize should redraw anchors to match new image size
-window.addEventListener('resize', () => {
+// Window resize, zooming and the pane divider should redraw anchors to match the new image size
+function redrawVerifyAnchorsIfShown() {
     const verifySec = document.getElementById('verify-sec');
     if (verifySec && !verifySec.classList.contains('hidden')) {
         drawVerifyAnchors();
     }
-});
+}
+window.addEventListener('resize', redrawVerifyAnchorsIfShown);
+new ResizeObserver(redrawVerifyAnchorsIfShown).observe(document.getElementById('verify-img'));
 
 async function clearArchiveContext() {
     try {
@@ -574,6 +591,14 @@ function saveVerifyCorrection() {
         showMessageModal({
             title: 'Missing Fields',
             message: 'Please provide both Assn ID and Page Number.',
+        });
+        return false;
+    }
+
+    if (verifyTakenAssnIds.has(parseInt(assnIdInput))) {
+        showMessageModal({
+            title: 'Assn Already Scanned',
+            message: `Assn ${parseInt(assnIdInput)} was scanned in an earlier batch.`,
         });
         return false;
     }
@@ -623,9 +648,9 @@ async function runFinalizeScans() {
     }
 
     const tiffPath = document.getElementById('proc-tiff-path').value;
-    const assnPath = document.getElementById('proc-assnversions-path').value;
-    const newName = document.getElementById('proc-new-name').value.trim();
-    
+    const assnPath = processedAssnPath();
+    const guessNames = !!document.getElementById('proc-guess-names').checked;
+
     const spinner = document.getElementById('finalize-scans-spinner');
     const label = document.getElementById('finalize-scans-label');
     spinner.classList.remove('hidden');
@@ -641,9 +666,11 @@ async function runFinalizeScans() {
     ws.onopen = () => ws.send(JSON.stringify({
         tiff_file: tiffPath,
         assn_file: assnPath,
-        new_file_name: newName,
         corrections: verifyCorrections,
-        guess_names: !!document.getElementById('proc-guess-names').checked
+        guess_names: guessNames,
+        guess_remaining_names: guessNames && procGuessRemainingNames(),
+        // Finalize replaces the batch Verify showed; earlier batches stay as they are.
+        rerun_last_batch: true,
     }));
     
     let fullOutput = "";
@@ -668,12 +695,12 @@ async function runFinalizeScans() {
             // Stay on the page so the corrections are not lost.
             showMessageModal({
                 title: 'Finalize Failed',
-                message: 'Reprocessing scans failed, so the .assn file is incomplete:\n\n'
+                message: 'Reprocessing scans failed, so the .assn file was left as it was:\n\n'
                     + fullOutput.slice(errorAt).split(/\n\s*Stacktrace:/)[0].replace(/\s*Done\s*$/, '').trim(),
             });
             return;
         }
-        // process_scans rewrote the .assn archive in its own temp dir; drop the verify extract.
+        // Processing closed the file Verify had open and wrote a new .assn; make sure the session is gone.
         await clearArchiveContext();
         resetVerifySessionState();
         showMessageModal({

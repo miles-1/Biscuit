@@ -1,4 +1,4 @@
-// Main-menu navigation, the file-picker / existing-tmp modals, name-field helpers, and the
+// Main-menu navigation, the file-picker modal, name-field helpers, and the
 // generate-assignments and process-scans websocket runs.
 
 const WORKFLOW_VIEWBOX = { w: 554.393597012, h: 642.750550576 };
@@ -8,26 +8,24 @@ const WORKFLOW_SLOTS = {
     1: { x: 0, y: 0, w: 315, h: 54 },
     2: { x: 0, y: 218.560058594, w: 315, h: 54 },
     3: { x: 0, y: 335.872070313, w: 315, h: 54 },
-    4: { x: 0, y: 496.808105469, w: 315, h: 54 },
 };
 
 const WORKFLOW_STEP_TOOLTIPS = {
     'assignment-pdfs': 'Step [1] generates one pdf for every assignment version (plus the key).',
     'students-complete': 'Each student gets a unique version of the assignment. Notes:\n - Multiple copies of the same version should not be distributed to students.',
     'scan-file': 'Scan all student pages as a single multi-page `.tiff` or `.pdf`, or as a folder of `.png` / `.jpeg` / `.tiff` / `.pdf` files (page order is the natural filename order; subfolders are ignored). Notes:\n - Preferrably, use a scan resolution at least 200 dpi. PDFs are rasterized at 200 dpi.\n - This scan will be converted to a pure black-and-white photo (not greyscale) so no need to use a different color setting than that.\n - If the assignments have staples in the corner, you can physically cut the corner of the assignment to remove the staple. The remaining anchor boxes (black dots around perimeter) will be sufficient for recognition. If you do this, consider feeding pages into the scanner backwards to give scanner a full edge to work with.',
-    'assnversions': 'Step [1] generates this file alongside the assignment versions `.pdf`s. This file contains information about where questions and answer bubbles are physically located in the assignments.',
-    'assn': 'Step [2] generates this file, which contains scanned pages of student work, computer-detected answers, and all other information required for grading.',
+    'assnversions': 'Step [1] generates this `.assn` file alongside the assignment versions `.pdf`s. It holds where questions and answer bubbles are physically located in the assignments, and no scans yet.',
+    'assn': 'The same `.assn` file from step [1], after step [2] adds scans to it: scanned pages of student work, computer-detected answers, and all other information required for grading.\n - Run step [2] once per batch of scans (for example, one per class period) into the same file. Grading work, names and feedback templates are shared across all batches.',
     'feedback-pdfs': 'Step [3] generates these per-student feedback `.pdf`s exported after grading.\n - #drive If the class roster included an `Email` column when the assignment was created (see step [1]), Finish & Export can upload PDFs under `Biscuit/class_name` in Google Drive after a one-time Google account link.',
     'grades-csvs': 'Step [3] exports two scores spreadsheets: one detailed version with per-question information, and a second with student totals.\n - #canvas If the class roster included an `ID` column when the assignment was created (see step [1]), the second spreadsheet can be uploaded directly to Canvas for score submission.',
     'training-data': '_(Optional)_ #namereader Handwriting samples for name recognition, kept by the app in a folder next to the class roster with one subfolder per student. Step [3] adds to it every time you Finish & Export: crops of the printed name line from each scan, plus crops from the handwritten name table if your assignment included one (see step [1]). Samples already stored for a student are skipped, so processing later batches of scans grows the folder instead of replacing it.',
-    'namereader': '_(Optional)_ #namereader Step [4] trains this file, a neural network that identifies student names, from the handwriting stored for a class. It is large and can take significant time to generate, but the app keeps it next to the class roster and only one is needed per class. Once handwriting has been added for new students, fine-tuning folds them in without starting over.\n - #usenamereader Step [2] can then guess written names for future assignments in that class.',
+    'namereader': '_(Optional)_ #namereader Classes → Train… trains this file, a neural network that identifies student names, from the handwriting stored for a class. It is large and can take significant time to generate, but the app keeps it next to the class roster and only one is needed per class. Once handwriting has been added for new students, fine-tuning folds them in without starting over.\n - #usenamereader Step [2] can then guess written names for future assignments in that class.',
 };
 
 const WORKFLOW_BUTTON_TOOLTIPS = {
-    1: 'Create or upload a master file (`.json`) that contains assignment information. From this, build randomized assignment `.pdf`s and supporting files.\n - #namereader When creating the assignment, you can include a question where students will hand-write their names multiple times to be used for identifying their names on future assignments.\nOptionally select a class so its roster (a `.csv` file) is bundled into the archive.\n - #canvas If the roster has an `ID` header, the final grades `.csv` export can be used to import those scores into Canvas.\n - #drive If the roster has an `Email` header, the feedback `.pdf`s can be exported to a per-student Google Drive folder (read-only) automatically shared with them.',
-    2: 'Read scanned pages, locate bubbles/anchors, and build a `.assn` file that is used for grading.\n - #usenamereader With "Guess student names" checked, the name reader trained for this assignment\'s class guesses names from the name line and stores them on each assignment in grading data. These should be manually verified.',
-    3: 'Assign student names and enter/review grades for each question. Produce feedback files and score spreadsheets.\n - #namereader Finish & Export also files this assignment\'s handwriting samples under the class, ready for step [4].',
-    4: '#namereader Train or fine-tune a name-reading neural network for a class, so names on future assignments can be guessed instead of typed.',
+    1: 'Create or upload a master file (`.json`) that contains assignment information. From this, build randomized assignment `.pdf`s and the `.assn` file that steps [2] and [3] use.\n - #namereader When creating the assignment, you can include a question where students will hand-write their names multiple times to be used for identifying their names on future assignments.\nOptionally select a class so its roster (a `.csv` file) is bundled into the archive.\n - #canvas If the roster has an `ID` header, the final grades `.csv` export can be used to import those scores into Canvas.\n - #drive If the roster has an `Email` header, the feedback `.pdf`s can be exported to a per-student Google Drive folder (read-only) automatically shared with them.',
+    2: 'Read scanned pages, locate bubbles/anchors, and add them to the assignment\'s `.assn` file for grading. Each run adds one batch of scans to the same file, so later batches (for example, another class period) can be added even after grading has started.\n - #usenamereader With "Guess student names" checked, the name reader trained for this assignment\'s class guesses names from the name line and stores them on each assignment in grading data. On a later batch, "Guess from remaining names" only picks students who do not already have an assignment in the file. These should be manually verified.',
+    3: 'Assign student names and enter/review grades for each question. Produce feedback files and score spreadsheets.\n - #namereader Finish & Export also files this assignment\'s handwriting samples under the class, ready for Classes → Train….',
 };
 
 const WORKFLOW_TAG_REPLACEMENTS = {
@@ -290,22 +288,6 @@ function setStartGradingLoading(isLoading) {
     startGradingLabel.textContent = isLoading ? "Starting..." : "Start Grading";
 }
 
-function pickExistingTmpOption(messageText) {
-    return new Promise(resolve => {
-        existingTmpMessage.textContent = messageText || "Data from a previous session was found for this .assn file.\nChoose one option:";
-        existingTmpModal.classList.remove('hidden');
-        const cleanup = () => {
-            existingTmpModal.classList.add('hidden');
-            existingTmpLoadBtn.onclick = null;
-            existingTmpReplaceBtn.onclick = null;
-            existingTmpCancelBtn.onclick = null;
-        };
-        existingTmpLoadBtn.onclick = () => { cleanup(); resolve('load_existing'); };
-        existingTmpReplaceBtn.onclick = () => { cleanup(); resolve('replace_existing'); };
-        existingTmpCancelBtn.onclick = () => { cleanup(); resolve('cancel'); };
-    });
-}
-
 function pickFile(inputId, acceptExts) {
     currentPickerInput = inputId;
     currentPickerAcceptExts = Array.isArray(acceptExts)
@@ -398,13 +380,20 @@ async function loadFilePickerDir(dir) {
                             closeFilePicker();
                             return;
                         }
+                        if (currentPickerInput === 'grade-import-templates') {
+                            closeFilePicker();
+                            importFeedbackTemplatesFromPath(entry.path);
+                            return;
+                        }
                         document.getElementById(currentPickerInput).value = entry.path;
                         if (currentPickerInput === 'gen-master-path') {
                             syncGenerateNameFromPath();
                             validateMasterPath();
-                        } else if (currentPickerInput === 'proc-assnversions-path') {
-                            syncProcessNameFromPath();
+                        } else if (currentPickerInput === 'proc-assn-path') {
                             bustScanImageCache();
+                            // A newly chosen file starts with both name-guessing boxes checked.
+                            procGuessNamesAutoFor = null;
+                            procGuessRemainingAutoFor = null;
                             refreshProcArchiveInfo();
                         } else if (currentPickerInput === 'proc-tiff-path') {
                             syncProcessNameFromTiff();
@@ -493,15 +482,7 @@ function syncGenerateNameFromPath() {
     updateGenerateNameStatus();
 }
 
-function syncProcessNameFromPath() {
-    if (isNonBiscuitMode()) return;
-    const assnVersionsPath = document.getElementById('proc-assnversions-path').value;
-    const parts = splitPath(assnVersionsPath);
-    document.getElementById('proc-new-name').value = stripExtension(parts.file, ".assnversions");
-    updateProcessNameStatus();
-}
-
-// Non-Biscuit runs have no .assnversions to name the output after, so follow the scan source instead.
+// Non-Biscuit runs write a new .assn, named after the scan source.
 function syncProcessNameFromTiff() {
     if (!isNonBiscuitMode()) return;
     const tiffPath = document.getElementById('proc-tiff-path').value;
@@ -530,6 +511,10 @@ function applyProcessModeDisabledState() {
     setProcessControlsDisabled(document.getElementById('proc-namereader-row'), nonBiscuit);
     const fields = document.getElementById('proc-non-biscuit-fields');
     if (fields) fields.classList.toggle('hidden', !nonBiscuit);
+    // Biscuit runs add a batch to the chosen .assn; only Non-Biscuit runs name a new file.
+    const nameRow = document.getElementById('proc-new-name-row');
+    if (nameRow) nameRow.classList.toggle('hidden', !nonBiscuit);
+    renderProcAssnStatus();
     applyProcNameReaderState();
 }
 
@@ -539,27 +524,59 @@ function updateProcessModeUi() {
     if (nonBiscuit) {
         if (document.getElementById('proc-tiff-path').value.trim()) syncProcessNameFromTiff();
         else updateProcessNameStatus();
-    } else if (document.getElementById('proc-assnversions-path').value.trim()) {
-        syncProcessNameFromPath();
-    } else {
-        updateProcessNameStatus();
     }
 }
 
+// Batches and assns already in a .assn (see /api/assn_status), or null when it can't be read.
+async function fetchAssnStatus(path) {
+    try {
+        const res = await fetch('/api/assn_status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ assn_file: path }),
+        });
+        const data = await res.json();
+        return res.ok && data.status === 'success' ? data : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function joinDirAndFile(dir, file) {
+    return !dir || dir === "." ? file : (dir.endsWith('/') ? `${dir}${file}` : `${dir}/${file}`);
+}
+
+let genNameStatusSeq = 0;
+
+// Create Assignment writes `<name>.assn` next to the master file. An existing file with no scans
+// is simply replaced; one that already has scans is refused, so say so before the run.
 async function updateGenerateNameStatus() {
     const masterPath = document.getElementById('gen-master-path').value;
     const newNameInput = document.getElementById('gen-new-name');
     const warning = document.getElementById('gen-name-warning');
     const parts = splitPath(masterPath);
-    const targetName = `${newNameInput.value.trim()}.assnversions`;
-    const exists = await fileExistsInDir(parts.dir || ".", targetName);
-    setNameFieldState(newNameInput, warning, exists, ".assnversions");
+    const name = newNameInput.value.trim();
+    const seq = ++genNameStatusSeq;
+    if (!name) {
+        setNameFieldState(newNameInput, warning, false, ".assn");
+        return;
+    }
+    const status = await fetchAssnStatus(joinDirAndFile(parts.dir || ".", `${name}.assn`));
+    if (seq !== genNameStatusSeq) return;
+    if (status && status.exists && (status.error || status.batch_count > 0)) {
+        newNameInput.style.outline = "2px solid #dc2626";
+        warning.style.color = "#b91c1c";
+        warning.textContent = status.error
+            ? `${name}.assn already exists and can't be read, so it won't be replaced. Choose another name.`
+            : `${name}.assn already has scans in it. Choose another name.`;
+        return;
+    }
+    setNameFieldState(newNameInput, warning, !!(status && status.exists), ".assn");
 }
 
 async function updateProcessNameStatus() {
-    const basePath = isNonBiscuitMode()
-        ? document.getElementById('proc-tiff-path').value
-        : document.getElementById('proc-assnversions-path').value;
+    if (!isNonBiscuitMode()) return;
+    const basePath = document.getElementById('proc-tiff-path').value;
     const newNameInput = document.getElementById('proc-new-name');
     const warning = document.getElementById('proc-name-warning');
     const parts = splitPath(basePath);
@@ -568,10 +585,18 @@ async function updateProcessNameStatus() {
     setNameFieldState(newNameInput, warning, exists, ".assn");
 }
 
-// Class + name-reader state for the .assnversions currently entered, so Process Scans knows
-// whether it can offer name guessing and whether the archive's roster has drifted.
+// Class + name-reader state for the .assn currently entered, so Process Scans knows whether it
+// can offer name guessing and whether the archive's roster has drifted, plus its batches
+// (procAssnStatus, from /api/assn_status).
 let procArchiveInfo = null;
+let procArchiveInfoPath = null;
+let procAssnStatus = null;
 let procArchiveInfoSeq = 0;
+// Archive path for which "Guess student names" was last auto-checked. The box is checked once when
+// guessing becomes available for a file; a user who unchecks it keeps it unchecked across status
+// refreshes of the same file. "Guess from remaining names" follows the same rule.
+let procGuessNamesAutoFor = null;
+let procGuessRemainingAutoFor = null;
 let procArchiveInfoTimer = null;
 
 // Typing a path a character at a time should not open the archive on every keystroke.
@@ -581,14 +606,20 @@ function scheduleProcArchiveInfoRefresh() {
 }
 
 async function refreshProcArchiveInfo() {
-    const path = document.getElementById('proc-assnversions-path').value.trim();
+    const path = document.getElementById('proc-assn-path').value.trim();
     const seq = ++procArchiveInfoSeq;
     procArchiveInfo = null;
+    procAssnStatus = null;
     if (!path) {
+        procGuessNamesAutoFor = null;
+        procGuessRemainingAutoFor = null;
+        renderProcAssnStatus();
         applyProcNameReaderState();
         return;
     }
+    renderProcAssnStatus();
     let info = null;
+    const statusPromise = path.toLowerCase().endsWith('.assn') ? fetchAssnStatus(path) : Promise.resolve(null);
     try {
         const res = await fetch('/api/archive_class_info', {
             method: 'POST',
@@ -600,27 +631,100 @@ async function refreshProcArchiveInfo() {
     } catch (e) {
         // Leave the checkbox disabled; the run itself will report a bad path.
     }
+    const assnStatus = await statusPromise;
     if (seq !== procArchiveInfoSeq) return;
     procArchiveInfo = info;
+    procArchiveInfoPath = info ? path : null;
+    procAssnStatus = assnStatus ? { ...assnStatus, path } : null;
+    renderProcAssnStatus();
     applyProcNameReaderState();
+}
+
+// One line under the .assn input: which batch this run adds, or why the file can't take scans.
+function renderProcAssnStatus() {
+    const el = document.getElementById('proc-assn-status');
+    if (!el) return;
+    const path = document.getElementById('proc-assn-path').value.trim();
+    el.classList.remove('proc-hint-error');
+    if (isNonBiscuitMode() || !path) {
+        el.textContent = '';
+        return;
+    }
+    const st = procAssnStatus;
+    const fail = (text) => { el.textContent = text; el.classList.add('proc-hint-error'); };
+    if (!path.toLowerCase().endsWith('.assn')) return fail('Choose the .assn file Create Assignment made.');
+    if (!st) { el.textContent = ''; return; }
+    if (!st.exists) return fail('File not found.');
+    if (st.error) return fail(st.error);
+    if (st.non_biscuit) return fail('This file holds Non-Biscuit scans and cannot take more scans.');
+    if (st.open_in_grading) return fail('This file is open in Grade Assignments. Leave grading before adding scans.');
+    if (st.processing) return fail('Process Scans is adding scans to this file right now.');
+    const n = st.batch_count || 0;
+    let text = n === 0
+        ? 'No scans yet. This run will be batch 1.'
+        : `${n} batch${n === 1 ? '' : 'es'}, ${st.assn_count} assignment${st.assn_count === 1 ? '' : 's'} scanned. This run will be batch ${n + 1}.`;
+    if (st.open_elsewhere_host) {
+        return fail(`${text} But it appears to be open on ${st.open_elsewhere_host}; close it there first.`);
+    }
+    el.textContent = text;
+}
+
+function procAssnHasBatches() {
+    return !isNonBiscuitMode() && !!procAssnStatus && !procAssnStatus.error && procAssnStatus.batch_count > 0;
 }
 
 function applyProcNameReaderState() {
     const checkbox = document.getElementById('proc-guess-names');
     const status = document.getElementById('proc-namereader-status');
     if (!checkbox || !status) return;
+    applyProcNameReaderCheckbox(checkbox, status);
+    applyProcGuessRemainingState();
+}
+
+// "Guess from remaining names": only for a file that already has a batch, and only while
+// "Guess student names" is checked. Checked once per file, like the main box.
+function applyProcGuessRemainingState() {
+    const row = document.getElementById('proc-guess-remaining-row');
+    const sub = document.getElementById('proc-guess-remaining');
+    const main = document.getElementById('proc-guess-names');
+    if (!row || !sub || !main) return;
+    const show = procAssnHasBatches() && main.checked && !main.disabled;
+    row.classList.toggle('hidden', !show);
+    sub.disabled = !show;
+    if (show && procGuessRemainingAutoFor !== procAssnStatus.path) {
+        sub.checked = true;
+        procGuessRemainingAutoFor = procAssnStatus.path;
+    }
+}
+
+function procGuessRemainingNames() {
+    const sub = document.getElementById('proc-guess-remaining');
+    return !!(sub && !sub.disabled && sub.checked);
+}
+
+function applyProcNameReaderCheckbox(checkbox, status) {
     const nonBiscuit = isNonBiscuitMode();
     const available = !nonBiscuit && !!procArchiveInfo && !!procArchiveInfo.has_namereader;
     checkbox.disabled = !available;
-    if (!available) checkbox.checked = false;
+    if (available) {
+        if (procGuessNamesAutoFor !== procArchiveInfoPath) {
+            checkbox.checked = true;
+            procGuessNamesAutoFor = procArchiveInfoPath;
+        }
+    } else {
+        checkbox.checked = false;
+        // A pending status lookup (procArchiveInfo briefly null) is not "unavailable": keep the
+        // record so a refresh of the same file does not re-check a box the user unchecked.
+        if (nonBiscuit || procArchiveInfo) procGuessNamesAutoFor = null;
+    }
     if (nonBiscuit) {
         status.textContent = '';
     } else if (!procArchiveInfo) {
-        status.textContent = 'Choose a .assnversions file to see whether its class has a trained name reader.';
+        status.textContent = 'Choose a .assn file to see whether its class has a trained name reader.';
     } else if (available) {
         status.textContent = `Using the name reader trained for ${procArchiveInfo.class_name}.`;
     } else if (procArchiveInfo.class_name) {
-        status.textContent = `${procArchiveInfo.class_name} has no name reader yet. Train one in step [4].`;
+        status.textContent = `${procArchiveInfo.class_name} has no name reader yet. Train one under Classes → Train….`;
     } else {
         status.textContent = 'This assignment has no class roster, so names cannot be guessed.';
     }
@@ -698,8 +802,9 @@ async function processScans() {
     const nonBiscuit = isNonBiscuitMode();
     const out = document.getElementById('proc-output');
 
-    const payload = { tiff_file: tiffPath, new_file_name: newFileName };
+    const payload = { tiff_file: tiffPath };
     if (nonBiscuit) {
+        payload.new_file_name = newFileName;
         const pagesPerStudent = parseInt(document.getElementById('proc-pages-per-student').value, 10);
         const totalPoints = parseFloat(document.getElementById('proc-total-points').value);
         if (!Number.isInteger(pagesPerStudent) || pagesPerStudent < 1) {
@@ -723,10 +828,11 @@ async function processScans() {
         payload.assn_type = document.getElementById('proc-assn-type').value;
         payload.class_name = classSelect ? classSelect.value.trim() : '';
     } else {
-        const assnVersionsPath = document.getElementById('proc-assnversions-path').value;
-        payload.assn_file = assnVersionsPath;
+        const assnPath = document.getElementById('proc-assn-path').value;
+        payload.assn_file = assnPath;
         payload.guess_names = !!document.getElementById('proc-guess-names').checked;
-        if (procArchiveInfo && !await offerArchiveRosterUpdate(assnVersionsPath, procArchiveInfo)) return;
+        payload.guess_remaining_names = payload.guess_names && procGuessRemainingNames();
+        if (procArchiveInfo && !await offerArchiveRosterUpdate(assnPath, procArchiveInfo)) return;
     }
 
     out.textContent = "Running...\n";
@@ -742,6 +848,7 @@ async function processScans() {
         out.scrollTop = out.scrollHeight;
         if (String(event.data).trim() === "Done") {
             const succeeded = !/\nError:/.test(out.textContent) && !out.textContent.startsWith("Error:");
+            if (!nonBiscuit) refreshProcArchiveInfo(); // the batch count changed
             if (succeeded) {
                 bustScanImageCache();
                 // Verify Scans only fixes data matrix / anchor reads, which this mode never does.

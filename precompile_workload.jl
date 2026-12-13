@@ -77,6 +77,29 @@ try
 catch
 end
 
+# 5b. .assn store (SQLite): create, write, read, list, export
+try
+    mktempdir() do dir
+        src = mkpath(joinpath(dir, "src", "annotated", "assn_0"))
+        write(joinpath(src, "0001.png"), UInt8[0x89, 0x50, 0x4e, 0x47])
+        path = joinpath(dir, "warmup.assn")
+        Biscuit.AssnStore.create_store_atomically(path) do store
+            Biscuit.AssnStore.write_json!(store, "master.json", sample_dict)
+            Biscuit.AssnStore.import_dir!(store, joinpath(dir, "src"))
+        end
+        Biscuit.AssnStore.with_store(path) do store
+            _ = Biscuit.AssnStore.read_json(store, "master.json")
+            _ = Biscuit.AssnStore.read_file(store, "annotated/assn_0/0001.png")
+            _ = Biscuit.AssnStore.list_files(store; prefix="annotated/")
+            Biscuit.AssnStore.claim_open_by!(store)
+            _ = Biscuit.AssnStore.open_elsewhere_host(store)
+            Biscuit.AssnStore.release_open_by!(store)
+            Biscuit.AssnStore.export_files(store, joinpath(dir, "out"))
+        end
+    end
+catch
+end
+
 # 6. NameReader preprocessing warmup
 try
     dummy_img = fill(UInt8(255), (151, 550))

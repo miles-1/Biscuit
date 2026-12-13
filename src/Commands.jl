@@ -99,6 +99,7 @@ function typst_compile_feedback_bundle(;
     assn_scanned_pages_file::String,
     output_dir::String,
     source_file::String=feedback_typst_file(),
+    work_dir::Union{Nothing,String}=nothing,
 )::Nothing
     args = [
         "compile",
@@ -110,7 +111,7 @@ function typst_compile_feedback_bundle(;
         "-",
         output_dir,
     ]
-    return _run_typst_stdin(source_file, args)
+    return _run_typst_stdin(source_file, args; dir=work_dir)
 end
 
 function _without_assignment_import(src::String)::String

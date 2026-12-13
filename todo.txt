@@ -2,7 +2,6 @@
 - [ ] user does not call close on web socket?
 - [ ] make sure to delete temp folders from julia and from archives
 - [ ] slide window resize between left and right
-- [ ] ability to copy notes from other file?
 - [ ] make better randomizer to fill pages - get q heights by query
 - [ ] caffeinate on train
 - [ ] original images 14.1 MB, annotated are 110.7 MB. Also, tiff size all over. How to control better?
@@ -21,6 +20,12 @@
 - [ ] way to edit scans of particular pages in grading?
 
 COMPLETED, UNTESTED
+- [x] assignment ID printed right-aligned to the data matrix's right edge (assignment.typ)
+- [x] TF scores rounded to 2 decimals (2 of 3 on a 1-point question = 0.67), same in Julia pre-grading and JS grading; CSV numbers drop float noise
+- [x] Process Scans: "Guess student names" checked by default once name guessing becomes available for a file (stays unchecked if the user unchecks it)
+- [x] feedback template drag-and-drop: drops anywhere in the list (gaps included) now move; no marker on drops that would not change the order
+- [x] Import Templates button in Grade Questions: merges feedback templates from another .assn (warns if its master.json differs)
+- [x] Delete Assn button in Assign Names (with confirmation; permanent on Save Work)
 - [x] missing pages: annotated pages saved by page number; Verify Scans opens if pages with questions are missing; "Omit Missing Pages" (grayed while pages are unidentified/failed) or Go Back; blank missing pages omitted automatically
 - [x] grading/name panes show dashed "Missing Page Scan" placeholders; q-line at the printed position; MC/TF on missing pages must be picked by hand
 - [x] feedback PDF: omitted pages marked with * and a grader note; yellow partial-credit cells; question IDs / arrows link between scores, notes, and scan

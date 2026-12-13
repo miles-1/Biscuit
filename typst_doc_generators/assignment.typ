@@ -43,7 +43,9 @@
   if type(random_vars) != array or random_vars.len() == 0 or type(random_values) != dictionary {return}
   block(stroke:red + 0.5pt, inset:6pt, radius:3pt, text(red, {
     strong[Random values used in this key: ]
-    random_vars.map(spec => [#raw(spec.name) = #str(random_values.at(spec.name, default:"?"))]).join([, ])
+    // Array vars (those with `length`) show as `(1, 2, 3)`.
+    let fmt(val) = if type(val) == array {"(" + val.map(str).join(", ") + ")"} else {str(val)}
+    random_vars.map(spec => [#raw(spec.name) = #fmt(random_values.at(spec.name, default:"?"))]).join([, ])
   }))
 }
 
@@ -285,8 +287,12 @@
           } else {
             let p_indx = counter(page).get().first()
             place(left+bottom, dx: 15pt, dy: -15pt, {
-              assn_page_data_matrix((assn_id:assn_id, page:p_indx))
-              [#std.v(3pt,weak:true) #h(8pt) #assn_id]
+              // ID right-aligned under the data matrix.
+              let dm = assn_page_data_matrix((assn_id:assn_id, page:p_indx))
+              let dm_w = measure(dm).width
+              dm
+              std.v(3pt, weak:true)
+              box(width: dm_w, align(right, str(assn_id)))
             })
             for y in linspace(15, 772, 5) {
               place(left+top, dx:15pt, dy:y*1pt, anchor)

@@ -2,10 +2,12 @@ module Server
 
 using Oxygen
 using HTTP
+import JSON3
 using CSV
 using Dates
 
-using ..ArchiveUtils
+using ..AssnStore
+using ..GradingData
 using ..JsonIO
 using ..Commands
 using ..GoogleDrive
@@ -20,30 +22,25 @@ using ..Paths: package_root, resolve_under_workspace, config_dir
 export serve, serveparallel, terminate, julia_main
 
 const STATE = Dict{String, Any}(
+    # Path of the .assn open for grading or Verify Scans, and its open AssnStore.Store.
     "assn_archive_path" => nothing,
-    "temp_archive_dir" => nothing,
+    "assn_store" => nothing,
+    # "grading" or "verify": Verify Scans' session may be closed by its own Finalize run, a grading
+    # session may not be pulled out from under the grader.
+    "assn_session_purpose" => nothing,
+    # The .assn Process Scans is writing a batch into right now (grading must not open it).
+    "processing_assn_path" => nothing,
+    # Timer refreshing the store's `open_by` heartbeat while a session is open.
+    "open_by_timer" => nothing,
 )
 const PREVIEW_COMPILE_LOCK = ReentrantLock()
 
-# On exit, fold any work in the unpacked temp dir back into the .assn archive it came from, then
-# clean the temp dir up. If repacking fails for any reason, the temp dir is intentionally left in
-# place so the work (which also lives in grading_data.json there) can be recovered next session.
+# Grading work is saved into the .assn as it happens, so on exit there is nothing to fold back in:
+# just release the open_by mark and close the store.
 atexit() do
-    temp_dir = get(STATE, "temp_archive_dir", nothing)
-    archive_path = get(STATE, "assn_archive_path", nothing)
-    if isa(temp_dir, String) && isdir(temp_dir)
-        repacked = false
-        if isa(archive_path, String) && isfile(archive_path)
-            try
-                make_archive_from_dir(temp_dir, archive_path; rebuild=true)
-                repacked = true
-            catch e
-                @warn "Failed to repack archive on exit; leaving temp dir in place" exception=e temp_dir
-            end
-        end
-        if repacked
-            rm(temp_dir; force=true, recursive=true)
-        end
+    try
+        _close_assn_session!()
+    catch
     end
 
     try
@@ -185,7 +182,7 @@ function _retire_previous_instance!(port::Integer)::Nothing
     end
     println("Found a previous Biscuit instance (pid $pid) on port $port; shutting it down...")
     flush(stdout)
-    # SIGTERM first so the atexit hook can fold in-progress grading back into the .assn archive.
+    # SIGTERM first so the atexit hook can close the open .assn cleanly.
     _signal_pid(pid, false)
     if !_wait_for_exit(pid, 5)
         println("  Previous instance did not exit on request; forcing it.")

@@ -2,7 +2,9 @@ module ProcessScans
 
 import OpenCV as cv
 using Base64: base64decode
-using ..ArchiveUtils
+using Dates
+using ..AssnStore
+using ..GradingData: build_grading_data_from_store
 using ..JsonIO
 using ..Dmtx: decode_matrix
 using ..NameReader: load_name_reader, guess_assignment_names
@@ -11,7 +13,7 @@ using ..ScanInput
 using ..Classes: read_roster_table
 
 export process_scans, process_non_biscuit_scans, export_name_training_data, extract_name_field_crops
-export snapshot_name_crops, name_crops_dir
+export snapshot_name_crops, name_crops_dir, remove_last_batch!
 
 const Points2F64 = Vector{NTuple{2,Float64}}
 const pdf_width = 612
@@ -81,6 +83,69 @@ function try_decode_assn_page_matrix(image)::NamedTuple
     return parse_assn_page_payload(decoded)
 end
 
+# Anchor contour area limits for a w×h page. Scaled from ~150–300px² on 1704×2200 scans
+# (~3.75e6 pixels).
+function _anchor_area_bounds(w::Integer, h::Integer)::NTuple{2, Int64}
+    n_pixels = w * h
+    return (max(1, floor(Int64, 4e-5 * n_pixels)), ceil(Int64, 8e-5 * n_pixels))
+end
+
+# Shrinks a box `(x, y, w, h)` (0-based, in `ink`'s [x, y] pixels) to the data matrix inside
+# it by dropping edge rows and columns with too little ink. The matrix's left and bottom edges
+# are its solid L (nearly all ink) and its top and right edges are dotted timing lines (about
+# half ink), so the trim stops there; scan specks or an anchor glued on by closing do not.
+function _trim_sparse_edges(ink::AbstractMatrix{Bool}, box::NTuple{4, Int64}; solid::Float64=0.6, dotted::Float64=0.3)
+    (x, y, w, h) = box
+    x1, x2, y1, y2 = x + 1, x + w, y + 1, y + h
+    col_below(i, f) = count(@view ink[i, y1:y2]) < f * (y2 - y1 + 1)
+    row_below(j, f) = count(@view ink[x1:x2, j]) < f * (x2 - x1 + 1)
+    while x1 < x2 && y1 < y2
+        if col_below(x1, solid)
+            x1 += 1
+        elseif col_below(x2, dotted)
+            x2 -= 1
+        elseif row_below(y1, dotted)
+            y1 += 1
+        elseif row_below(y2, solid)
+            y2 -= 1
+        else
+            break
+        end
+    end
+    return (x1 - 1, y1 - 1, x2 - x1 + 1, y2 - y1 + 1)
+end
+
+# Box `(x, y, w, h)` of the data matrix in a corner crop, in crop pixels, or `nothing`.
+# Closing with a kernel ~2% of the crop's width merges the modules into blobs; each blob's
+# bounding box is trimmed of sparse edges, and the largest roughly square one bigger than an
+# anchor is the matrix.
+function _data_matrix_box_in_crop(corner::AbstractArray{UInt8, 3}, min_area::Real)
+    _, thresh = cv.threshold(corner, 0.0, 255.0, cv.THRESH_BINARY_INV | cv.THRESH_OTSU)
+    k = Int32(max(2, round(Int, 0.02 * size(corner, 2))))
+    kernel = cv.getStructuringElement(cv.MORPH_RECT, cv.Size(k, k))
+    closed = cv.morphologyEx(thresh, cv.MORPH_CLOSE, kernel)
+    contours, _ = cv.findContours(closed, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+    # Arrays here are (channels, width, height), so this is indexed [x, y].
+    ink = dropdims(Array(thresh), dims=1) .> 0
+    best = nothing
+    best_area = Float64(min_area)
+    for c in contours
+        cv.contourArea(c) > min_area || continue
+        r = cv.boundingRect(c)
+        box = _trim_sparse_edges(ink, (Int64(r.x), Int64(r.y), Int64(r.width), Int64(r.height)))
+        (_, _, bw, bh) = box
+        (bw > 0 && bh > 0 && 0.8 < bw / bh < 1.25) || continue
+        if bw * bh > best_area
+            best_area = bw * bh
+            best = box
+        end
+    end
+    return best
+end
+
+# Decodes the bottom-left data matrix. On success returns `(; assn_id, page, dm_box)`, with
+# `dm_box = (x, y, w, h)` the matrix's box in page pixels (or `nothing` if it could not be
+# found), so anchors detected inside the matrix can be ignored.
 function find_data_matrix(image_3d::AbstractArray{UInt8, 3}; kernel_size::NTuple{2,Int64}=(3,3))::NamedTuple
     w, h = size(image_3d, 2), size(image_3d, 3)
     # ~15% of the shorter side (250px was used for 1704×2200 scans).
@@ -96,11 +161,29 @@ function find_data_matrix(image_3d::AbstractArray{UInt8, 3}; kernel_size::NTuple
         corner_patched_3d = cv.morphologyEx(corner, cv.MORPH_OPEN, kernel)
         parsed = try_decode_assn_page_matrix(corner_patched_3d)
     end
-    return parsed
+    isempty(parsed) && return parsed
+    _, aamax = _anchor_area_bounds(w, h)
+    crop_box = _data_matrix_box_in_crop(corner, aamax)
+    dm_box = isnothing(crop_box) ? nothing :
+        (crop_box[1], crop_box[2] + (h - box_size), crop_box[3], crop_box[4])
+    return (; parsed..., dm_box)
+end
+
+# Drops detected anchors whose center lies inside `dm_box` grown by `margin_frac` of the page
+# width. A false anchor made of modules has its center inside the matrix, so the margin only
+# covers a slightly tight box; it stays small because the real bottom-left anchor's center is
+# only ~1% of the page width below the matrix.
+function drop_anchors_in_data_matrix(tiff_anchors::AbstractVector, dm_box, w::Real; margin_frac::Float64=0.0025)
+    isnothing(dm_box) && return tiff_anchors
+    (bx, by, bw, bh) = dm_box
+    m = margin_frac * w
+    inside((x, y)) = bx - m <= x <= bx + bw + m && by - m <= y <= by + bh + m
+    return filter(!inside, tiff_anchors)
 end
 
 # Pages scanned upside down carry the matrix in the top-right corner. Returns the decoded
 # matrix, the page in the orientation it was found in, and whether that meant rotating it.
+# The matrix's `dm_box` is in the pixels of the returned page.
 function find_data_matrix_either_way(image_3d::AbstractArray{UInt8, 3})
     dm_data = find_data_matrix(image_3d)
     isempty(dm_data) || return (dm_data, image_3d, false)
@@ -114,10 +197,7 @@ end
 
 function find_anchor_squares(image_3d::AbstractArray{UInt8, 3})::Vector{NTuple{2, Float64}}
     w, h = size(image_3d, 2), size(image_3d, 3)
-    # Scale from ~150–300px² on 1704×2200 scans (~3.75e6 pixels).
-    n_pixels = w * h
-    aamin = max(1, floor(Int64, 4e-5 * n_pixels))
-    aamax = ceil(Int64, 8e-5 * n_pixels)
+    aamin, aamax = _anchor_area_bounds(w, h)
     _, thresh = cv.threshold(image_3d, 0.0, 255.0, cv.THRESH_BINARY_INV | cv.THRESH_OTSU)
     kernel_size = cv.Size(Int32(2), Int32(2))
     kernel = cv.getStructuringElement(cv.MORPH_RECT, kernel_size)
@@ -201,6 +281,7 @@ function extract_tiff_data(
     scan::ScanInputSession;
     corrections::Dict{String, Any}=Dict{String, Any}(),
     page_elements_data,
+    taken_assn_ids::AbstractSet{<:Integer}=Set{Int64}(),
 )::Tuple{Dict{Int64, Dict{Int64, NamedTuple}}, Dict{Int64, NTuple{2, Int64}}, Dict{Int64, Dict{String, Any}}, Vector{Int64}}
     tiff_data = Dict{Int64, Dict{Int64, NamedTuple}}()
     ppage_dict = Dict{Int64, NTuple{2, Int64}}()
@@ -238,7 +319,14 @@ function extract_tiff_data(
             pts = [Tuple(Float64.(a)) for a in c["tiff_anchors"]]
             _correction_rotates_page(c) ? rotate_points_180(pts, w, h) : pts
         else
-            find_anchor_squares(image_3d)
+            found = find_anchor_squares(image_3d)
+            # Filled blocks of modules inside the data matrix can pass as anchors. Pages
+            # identified by hand in Verify Scans were not decoded, so they have no box.
+            dm_box = get(dm_data, :dm_box, nothing)
+            kept = drop_anchors_in_data_matrix(found, dm_box, w)
+            n_dropped = length(found) - length(kept)
+            n_dropped > 0 && println(" "^4 * "Ignored $n_dropped anchor$(n_dropped == 1 ? "" : "s") inside the data matrix")
+            kept
         end
         if isempty(dm_data)
             identify_issues[ppage_indx] = Dict{String, Any}(
@@ -267,6 +355,10 @@ function extract_tiff_data(
         assn_pages = get(page_elements_data, d.assn_id, nothing)
         error_kind = if assn_pages === nothing
             "unknown_assn"
+        elseif d.assn_id in taken_assn_ids
+            # Each printed copy has its own assn id, so this paper was already scanned in an
+            # earlier batch of this file (or it is a stray rescan); never merge it twice.
+            "assn_in_earlier_batch"
         elseif !haskey(assn_pages, d.page)
             "unknown_page"
         elseif length(pair_to_pages[(d.assn_id, d.page)]) > 1
@@ -280,7 +372,9 @@ function extract_tiff_data(
             assn_id_dict[d.page] = (; tiff_anchors=d.tiff_anchors, w=d.w, h=d.h, manual_anchors=d.manual_anchors)
             continue
         end
-        if error_kind != "duplicate"
+        if error_kind == "assn_in_earlier_batch"
+            println("Page $(d.ppage_indx): assn $(d.assn_id) was scanned in an earlier batch — leaving unidentified")
+        elseif error_kind != "duplicate"
             println("Page $(d.ppage_indx): decoded assn $(d.assn_id) page $(d.page) is not in this assignment — leaving unidentified")
         end
         issue = Dict{String, Any}(
@@ -1102,57 +1196,303 @@ function _merge_and_report(class_name::AbstractString, candidates::Vector{NameIm
     return result
 end
 
+### Process Scans: add a batch of scans to a .assn ###
+
+# What Process Scans needs from a .assn before it starts, read in one short look at the file.
+struct _BatchPlan
+    batch::Int
+    batches_before::Int             # batches in the file before this run (rerun: including the one replaced)
+    last_batch::Union{Nothing, Int} # number of the file's last batch before this run
+    taken_assn_ids::Set{Int64}      # assn ids scanned in batches this run keeps
+    used_names::Vector{String}      # names already used by those assns (for guess_remaining_names)
+end
+
+_entry_ids(entry)::Vector{Int64} = Int64[Int64(i) for i in get(entry, "assn_ids", Any[]) if i isa Real]
+
+function _batch_number(entry)::Int
+    n = get(entry, "batch", nothing)
+    n isa Real || throw(ArgumentError("batches.json has a batch without a number."))
+    return Int(n)
+end
+
+# Inputs the pipeline reads from the archive folder: the layout JSONs and the roster CSV.
+function _is_pipeline_input(path::AbstractString)::Bool
+    occursin('/', path) && return false
+    return path in ("master.json", "selection.json", "page_elements.json") || endswith(lowercase(path), ".csv")
+end
+
+function _plan_batch(store::Store; rerun_last_batch::Bool, guess_remaining_names::Bool)::_BatchPlan
+    batches = read_batches(store)
+    batches["non_biscuit"] && throw(ArgumentError(
+        "$(basename(store.path)) holds Non-Biscuit scans, and Non-Biscuit .assn files can't take more scans."
+    ))
+    host = open_elsewhere_host(store)
+    host === nothing || throw(ArgumentError(
+        "$(basename(store.path)) appears to be open for grading on $host. Close it there (and let any " *
+        "syncing finish) before adding scans."
+    ))
+    entries = batch_entries(batches)
+    rerun_last_batch && isempty(entries) && throw(ArgumentError(
+        "$(basename(store.path)) has no scans yet, so there is no batch to process again."
+    ))
+    last_batch = isempty(entries) ? nothing : _batch_number(entries[end])
+    replaced_ids = rerun_last_batch ? Set(_entry_ids(entries[end])) : Set{Int64}()
+    batch = rerun_last_batch ? last_batch : (isempty(entries) ? 1 : maximum(_batch_number, entries) + 1)
+
+    processed = something(read_json(store, "processed_assn_data.json"), Dict{String, Any}())
+    # Every assn id already in the file stays taken, including assns deleted in grading.
+    taken = setdiff(Set(_processed_assn_ids(processed)), replaced_ids)
+
+    used_names = String[]
+    if guess_remaining_names
+        for id in taken
+            name = _graded_student_name(processed, id)
+            name === nothing || push!(used_names, name)
+        end
+        # Names fixed by hand in grading count too.
+        grading = read_json(store, "grading_data.json")
+        if grading isa AbstractDict
+            for key in keys(grading)
+                id = tryparse(Int64, string(key))
+                (id === nothing || id in replaced_ids) && continue
+                name = _graded_student_name(grading, id)
+                name === nothing || push!(used_names, name)
+            end
+        end
+    end
+    return _BatchPlan(batch, length(entries), last_batch, taken, unique!(used_names))
+end
+
+_annotated_rel(path::AbstractString)::String = replace(String(path), '\\' => '/')
+
+"""
+    remove_last_batch!(store) -> batch number removed
+
+Take the file's last batch back out: its annotated scans and unidentified pages, its
+`scan_results.json` entries, its assns in `processed_assn_data.json`, `assn_scanned_pages.json`,
+`name_crops/` and `grading_data.json`, and its `batches.json` entry. Drops the `answer_svgs.json`
+cache. Runs in one transaction (joining the caller's, if any).
+"""
+function remove_last_batch!(store::Store)::Int
+    return transaction(store) do
+        batches = read_batches(store)
+        entries = batch_entries(batches)
+        isempty(entries) && throw(ArgumentError("$(basename(store.path)) has no batch to remove."))
+        last = entries[end]
+        n = _batch_number(last)
+        ids = _entry_ids(last)
+        for id in ids
+            delete_files!(store; prefix="annotated/assn_$id/")
+            delete_files!(store; prefix="$(NAME_CROPS_DIRNAME)/$(NAME_TABLE_CROPS_SUBDIR)/$id/")
+            delete_file!(store, "$(NAME_CROPS_DIRNAME)/$(NAME_FIELD_CROPS_SUBDIR)/$id.png")
+        end
+        delete_files!(store; prefix="annotated/unidentified_batch_$n/")
+
+        results = read_json(store, "annotated/scan_results.json")
+        if results isa AbstractVector
+            write_json!(store, "annotated/scan_results.json",
+                Any[r for r in results if !(r isa AbstractDict && get(r, "batch", nothing) == n)])
+        end
+        for file in ("processed_assn_data.json", "assn_scanned_pages.json", "grading_data.json")
+            data = read_json(store, file)
+            data isa AbstractDict || continue
+            for id in ids
+                delete!(data, string(id))
+            end
+            write_json!(store, file, data)
+        end
+        delete_file!(store, "answer_svgs.json")
+        batches["batches"] = entries[1:end-1]
+        write_json!(store, BATCHES_FILE, batches)
+        n
+    end
+end
+
+# Merge one processed batch from `work_dir` (the pipeline's scratch archive folder) into `store`.
+# Returns the assn ids it added.
+function _merge_batch!(store::Store, work_dir::String; batch::Int, scan_source::String)::Vector{Int64}
+    return transaction(store) do
+        annotated = joinpath(work_dir, "annotated")
+        processed_new = json_parsefile(joinpath(work_dir, "processed_assn_data.json"))
+        new_ids = _processed_assn_ids(processed_new)
+
+        for id in new_ids
+            delete_files!(store; prefix="annotated/assn_$id/")
+        end
+        unidentified_dir = "unidentified_batch_$batch"
+        if isdir(annotated)
+            for (dir_path, _, file_names) in walkdir(annotated)
+                for name in file_names
+                    name in (".DS_Store", "Thumbs.db", "desktop.ini") && continue
+                    rel = _annotated_rel(relpath(joinpath(dir_path, name), annotated))
+                    rel == "scan_results.json" && continue
+                    if startswith(rel, "unidentified/")
+                        rel = unidentified_dir * rel[(length("unidentified") + 1):end]
+                    end
+                    write_file!(store, "annotated/" * rel, read(joinpath(dir_path, name)))
+                end
+            end
+        end
+
+        results = something(read_json(store, "annotated/scan_results.json"), Any[])
+        results isa AbstractVector || (results = Any[])
+        scratch_results_file = joinpath(annotated, "scan_results.json")
+        if isfile(scratch_results_file)
+            for r in json_parsefile(scratch_results_file)
+                r isa AbstractDict || continue
+                r["batch"] = batch
+                if haskey(r, "image_path")
+                    path = _annotated_rel(r["image_path"])
+                    if startswith(path, "unidentified/")
+                        path = unidentified_dir * path[(length("unidentified") + 1):end]
+                    end
+                    r["image_path"] = path
+                end
+                push!(results, r)
+            end
+        end
+        write_json!(store, "annotated/scan_results.json", results)
+
+        for file in ("processed_assn_data.json", "assn_scanned_pages.json")
+            scratch_file = joinpath(work_dir, file)
+            isfile(scratch_file) || continue
+            merged = something(read_json(store, file), Dict{String, Any}())
+            for (k, v) in json_parsefile(scratch_file)
+                merged[string(k)] = v
+            end
+            write_json!(store, file, merged)
+        end
+
+        crops = name_crops_dir(work_dir)
+        if isdir(crops)
+            for id in new_ids
+                delete_files!(store; prefix="$(NAME_CROPS_DIRNAME)/$(NAME_TABLE_CROPS_SUBDIR)/$id/")
+            end
+            import_dir!(store, crops; prefix=NAME_CROPS_DIRNAME)
+        end
+
+        # Grading has started: give the new assns fresh entries and leave everything else alone.
+        grading = read_json(store, "grading_data.json")
+        if grading isa AbstractDict && !isempty(new_ids)
+            for (id, entry) in build_grading_data_from_store(store; assn_ids=new_ids)
+                grading[string(id)] = entry
+            end
+            write_json!(store, "grading_data.json", grading)
+        end
+
+        batches = read_batches(store)
+        push!(batches["batches"], Dict{String, Any}(
+            "batch" => batch,
+            "scan_source" => scan_source,
+            "processed_at" => Dates.format(Dates.now(), dateformat"yyyy-mm-ddTHH:MM:SS"),
+            "assn_ids" => new_ids,
+        ))
+        write_json!(store, BATCHES_FILE, batches)
+        new_ids
+    end
+end
+
+"""
+    process_scans(scan_path; assn_file, corrections=Dict(), namereader_file=nothing,
+                  rerun_last_batch=false, guess_remaining_names=false)
+
+Read one batch of scans and add it to `assn_file` (a `.assn` from Create Assignment). Each run
+adds a batch; earlier batches, grading work, names and feedback templates are kept. A page whose
+assn id was scanned in an earlier batch is left unidentified (`assn_in_earlier_batch`).
+
+With `rerun_last_batch` (Verify Scans' Finalize) the file's last batch is replaced by this run
+instead. Before a new batch the file is copied to `<assn_file>.bak`. The pipeline runs in a
+scratch folder and its results go into the file in one transaction, so a failed run leaves the
+file unchanged.
+
+With `guess_remaining_names`, name guessing only picks names not already used in the file.
+"""
 function process_scans(
     scan_path::String;
-    assn_versions_file::String,
+    assn_file::String,
     corrections::Dict{String, Any}=Dict{String, Any}(),
     namereader_file::Union{Nothing, AbstractString}=nothing,
-    output_name::Union{Nothing, AbstractString}=nothing,
+    rerun_last_batch::Bool=false,
+    guess_remaining_names::Bool=false,
 )
-    assn_archive_dir = dirname(abspath(assn_versions_file))
-    stem = if output_name !== nothing && !isempty(strip(String(output_name)))
-        strip(String(output_name))
-    else
-        first(splitext(basename(assn_versions_file)))
-    end
-    assn_archive_file = joinpath(assn_archive_dir, stem * ".assn")
-    cp(assn_versions_file, assn_archive_file; force=true)
-    println("Created: $assn_archive_file (copied from $assn_versions_file)")
-    with_scan_input(scan_path) do scan
-        println("Reading scans: ", scan.source)
-        with_archive_dir(assn_archive_file) do archive_dir
-            page_elements_file = joinpath(archive_dir, "page_elements.json")
-            @assert isfile(page_elements_file) "Missing page_elements.json in assnversions archive: $assn_versions_file"
-            annotated_dir = joinpath(archive_dir, "annotated")
+    assn_file = abspath(assn_file)
+    endswith(lowercase(assn_file), ".assn") ||
+        throw(ArgumentError("Choose the .assn file Create Assignment made for these scans."))
+    isfile(assn_file) || throw(ArgumentError("Could not find $assn_file"))
+    is_zip_file(assn_file) && throw(OldAssnFormatError(assn_file))
+
+    mktempdir() do work_dir
+        plan = with_store(assn_file) do store
+            p = _plan_batch(store; rerun_last_batch, guess_remaining_names)
+            for path in list_files(store)
+                _is_pipeline_input(path) && write(joinpath(work_dir, path), read_file(store, path))
+            end
+            p
+        end
+        page_elements_file = joinpath(work_dir, "page_elements.json")
+        isfile(page_elements_file) || throw(ArgumentError("$(basename(assn_file)) has no page_elements.json."))
+
+        if rerun_last_batch
+            println("Processing batch $(plan.batch) of $(basename(assn_file)) again (replacing it).")
+        else
+            backup = assn_file * ".bak"
+            cp(assn_file, backup; force=true)
+            println("Backed up: $backup")
+            println("Adding batch $(plan.batch) to $(basename(assn_file)).")
+        end
+
+        with_scan_input(scan_path) do scan
+            println("Reading scans: ", scan.source)
+            annotated_dir = joinpath(work_dir, "annotated")
             page_elements_data = load_page_elements_data(page_elements_file)
-            tiff_data, ppage_dict, identify_issues, auto_rotated = extract_tiff_data(scan; corrections, page_elements_data)
+            tiff_data, ppage_dict, identify_issues, auto_rotated = extract_tiff_data(
+                scan; corrections, page_elements_data, taken_assn_ids=plan.taken_assn_ids,
+            )
             effective_corrections = _with_auto_rotations(corrections, auto_rotated)
             mapped_data = get_mapped_data(; tiff_data, page_elements_data)
             assn_data = get_question_info_by_assn(scan; mapped_data, page_elements_data, ppage_dict, corrections=effective_corrections)
-            processed_assn_data = process_assn_data(assn_data; mapped_data, output_dir=archive_dir)
+            processed_assn_data = process_assn_data(assn_data; mapped_data, output_dir=work_dir)
             # Snapshot before annotation: the marks drawn below would otherwise land in the crops.
-            snapshot_name_crops(; scan, processed_assn_data, ppage_dict, archive_dir, corrections=effective_corrections)
+            snapshot_name_crops(; scan, processed_assn_data, ppage_dict, archive_dir=work_dir, corrections=effective_corrections)
             if namereader_file !== nothing && !isempty(strip(String(namereader_file)))
                 apply_name_reader_guesses!(
                     processed_assn_data;
                     scan,
                     ppage_dict,
                     mapped_data,
-                    archive_dir,
+                    archive_dir=work_dir,
                     namereader_file=String(namereader_file),
                     corrections=effective_corrections,
+                    exclude_names=(guess_remaining_names && !isempty(plan.used_names)) ? plan.used_names : nothing,
                 )
             end
             generate_marked_tiffs(scan; ppage_dict, tiff_data, mapped_data, processed_assn_data, output_dir=annotated_dir, identify_issues, corrections=effective_corrections)
-            make_archive_from_dir(archive_dir, assn_archive_file)
-            println("Updated: $assn_archive_file (added processed_assn_data.json and annotated scans)")
-            stale_tmp = abspath(assn_archive_file) * ".tmp"
-            if isdir(stale_tmp)
-                rm(stale_tmp; recursive=true, force=true)
-                println("Removed stale extract: $stale_tmp")
+        end
+
+        added, total, n_batches = with_store(assn_file) do store
+            transaction(store) do
+                # The file must still be as it was when this run started.
+                now_batches = batch_entries(read_batches(store))
+                now_last = isempty(now_batches) ? nothing : _batch_number(now_batches[end])
+                (length(now_batches) == plan.batches_before && now_last == plan.last_batch) || error(
+                    "$(basename(assn_file)) was changed by something else while the scans were processed. " *
+                    "Nothing was added; run Process Scans again."
+                )
+                rerun_last_batch && remove_last_batch!(store)
+                ids = _merge_batch!(store, work_dir; batch=plan.batch, scan_source=abspath(scan_path))
+                processed = something(read_json(store, "processed_assn_data.json"), Dict())
+                (ids, length(_processed_assn_ids(processed)), batch_count(read_batches(store)))
             end
         end
+        println(
+            "Batch $(plan.batch): $(length(added)) assignment(s) added. ",
+            "$(basename(assn_file)) now has $total assignment(s) from $n_batches batch(es).",
+        )
+        println("Saved: $assn_file")
+        note = sync_folder_note(assn_file)
+        note === nothing || println(note)
     end
+    return assn_file
 end
 
 ### Non-Biscuit scans ###
@@ -1240,7 +1580,8 @@ function _write_non_biscuit_annotated(pages, output_dir::String; pages_per_stude
             "page" => page,
             "anchors_ok" => true,
             "tiff_anchors" => Any[],
-            "image_path" => joinpath(dir_name, file_name),
+            "image_path" => "$dir_name/$file_name",
+            "batch" => 1,
         ))
     end
     open(joinpath(output_dir, "scan_results.json"), "w") do f
@@ -1305,6 +1646,7 @@ function process_non_biscuit_scans(
         _process_non_biscuit_pages(
             pages, assn_archive_file;
             per_student, num_students, stem, assn_type, total_points, class_csv_file,
+            scan_source=abspath(scan_path),
         )
     end
 end
@@ -1318,6 +1660,7 @@ function _process_non_biscuit_pages(
     assn_type::AbstractString,
     total_points::Real,
     class_csv_file,
+    scan_source::String="",
 )::String
     mktempdir() do build_dir
         write_json(name, data) = open(joinpath(build_dir, name), "w") do f
@@ -1336,6 +1679,15 @@ function _process_non_biscuit_pages(
         println("Created: page_elements.json")
         write_json("processed_assn_data.json", _non_biscuit_processed_assn_data(num_students))
         println("Created: processed_assn_data.json")
+        # One batch, and no more: Non-Biscuit files can't take further scans.
+        batches = new_batches(; non_biscuit=true)
+        push!(batches["batches"], Dict{String, Any}(
+            "batch" => 1,
+            "scan_source" => scan_source,
+            "processed_at" => Dates.format(Dates.now(), dateformat"yyyy-mm-ddTHH:MM:SS"),
+            "assn_ids" => collect(0:(num_students - 1)),
+        ))
+        write_json(BATCHES_FILE, batches)
 
         annotated_dir = joinpath(build_dir, "annotated")
         _write_non_biscuit_annotated(pages, annotated_dir; pages_per_student=per_student)
@@ -1346,14 +1698,13 @@ function _process_non_biscuit_pages(
             println("Added: $(basename(class_csv_file))")
         end
 
-        make_archive_from_dir(build_dir, assn_archive_file; rebuild=false)
+        create_store_atomically(assn_archive_file) do store
+            import_dir!(store, build_dir)
+        end
     end
     println("Created: $assn_archive_file")
-    stale_tmp = abspath(assn_archive_file) * ".tmp"
-    if isdir(stale_tmp)
-        rm(stale_tmp; recursive=true, force=true)
-        println("Removed stale extract: $stale_tmp")
-    end
+    note = sync_folder_note(assn_archive_file)
+    note === nothing || println(note)
     return assn_archive_file
 end
 
@@ -1498,8 +1849,10 @@ function apply_name_reader_guesses!(
     archive_dir::String,
     namereader_file::String,
     corrections::Dict{String, Any}=Dict{String, Any}(),
+    exclude_names::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
 )
     isfile(namereader_file) || throw(ArgumentError("`.namereader` file not found: $namereader_file"))
+    roster = _archive_roster_names(archive_dir)
     bundle = load_name_reader(namereader_file)
     page_of = Dict{Tuple{Int64,Int64}, Int}()
     for (ppage, (assn_id, page)) in pairs(ppage_dict)
@@ -1515,9 +1868,28 @@ function apply_name_reader_guesses!(
         return processed_assn_data
     end
 
+    # On a later batch, names already used in the file are taken: guess only among the rest.
+    guess_roster = roster
+    if exclude_names !== nothing
+        guess_roster = _remaining_names(something(roster, bundle.gallery.label_names), exclude_names)
+        enrolled = Set(_normalize_person_key(n) for n in bundle.gallery.label_names)
+        guessable = count(n -> _normalize_person_key(n) in enrolled, guess_roster)
+        n_used = length(Set(_normalize_person_key(n) for n in exclude_names))
+        if isempty(guess_roster)
+            println("NameReader: skipping name guesses: all $n_used name(s) on the roster are already used in earlier batches of this file.")
+            return processed_assn_data
+        elseif guessable == 0
+            println(
+                "NameReader: skipping name guesses: the $(length(guess_roster)) name(s) not used in earlier ",
+                "batches are not known to the name reader.",
+            )
+            return processed_assn_data
+        end
+        println("NameReader: guessing among $(length(guess_roster)) remaining name(s); $n_used already used in earlier batches.")
+    end
+
     crops = [item.crop for item in extracted]
-    roster = _archive_roster_names(archive_dir)
-    guesses = guess_assignment_names(bundle, crops; roster=roster, allow_unassigned=true)
+    guesses = guess_assignment_names(bundle, crops; roster=guess_roster, allow_unassigned=true)
     assigned = 0
     for guess in guesses
         assn_id = extracted[guess.index].assn_id
@@ -1563,6 +1935,12 @@ function match_label_to_roster(label::AbstractString, roster::Union{Nothing, Vec
         _normalize_person_key(name) == target && return name
     end
     return String(label)
+end
+
+# `roster` without the names in `used`, compared the way `match_label_to_roster` compares.
+function _remaining_names(roster::AbstractVector{<:AbstractString}, used)::Vector{String}
+    used_keys = Set(_normalize_person_key(n) for n in used)
+    return String[String(n) for n in roster if !(_normalize_person_key(n) in used_keys)]
 end
 
 function _normalize_person_key(name::AbstractString)

@@ -26,8 +26,11 @@ using .Paths
 include("JsonIO.jl")
 using .JsonIO
 
-include("ArchiveUtils.jl")
-using .ArchiveUtils
+include("AssnStore.jl")
+using .AssnStore
+
+include("GradingData.jl")
+using .GradingData
 
 include("Commands.jl")
 using .Commands

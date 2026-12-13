@@ -92,11 +92,193 @@ function discardBlankFeedback() {
     }
 }
 
-function commitCurrentGradingData() {
+// --- Auto-save ---
+// Grading work is written straight into the .assn a moment after each change. Every change goes
+// through scheduleAutosave(); only one save request is in flight at a time, and a change made
+// while one is running schedules another. A document-level listener (see initGradingAutosave)
+// also schedules a save after any click, keypress, or edit while grading, and identical data is
+// never sent twice, so a missed explicit call still gets saved.
+
+const AUTOSAVE_DELAY_MS = 1000;
+const AUTOSAVE_RETRY_MS = 5000;
+const autosaveState = {
+    path: null,          // .assn the session saves into; null when no grading session is open
+    timer: null,
+    inFlight: null,      // Promise of the running save
+    lastSaved: null,     // JSON last written successfully
+    error: null,
+    firstScheduledAt: 0, // when the pending timer was first set
+};
+
+function gradingDataSnapshot() {
     discardBlankFeedback();
     refreshAssnPointTotals();
-    return fetch('/api/save_grading_data', {method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(gradingData)})
+    return JSON.stringify(gradingData);
 }
+
+function setAutosaveStatus(state, detail = '') {
+    const text = state === 'saving' ? 'Saving…' : state === 'error' ? 'Not saved – retrying' : 'Saved';
+    document.querySelectorAll('.autosave-status').forEach((el) => {
+        el.dataset.state = state;
+        el.textContent = text;
+        el.title = state === 'error'
+            ? `Could not save to the .assn file: ${detail}`
+            : 'Grading work saves into the .assn file automatically.';
+    });
+}
+
+function saveGradingDataUrl(path) {
+    return `/api/save_grading_data?assn_file=${encodeURIComponent(path)}`;
+}
+
+// Start auto-saving into `path`. The first save goes out right away, so grading data the server
+// had to build (no grading_data.json yet) is stored.
+function beginGradingAutosave(path) {
+    clearTimeout(autosaveState.timer);
+    autosaveState.path = path;
+    autosaveState.timer = null;
+    autosaveState.lastSaved = null;
+    autosaveState.error = null;
+    setAutosaveStatus('saved');
+    scheduleAutosave(0);
+}
+
+// Stop auto-saving (after a final flush by the caller).
+function endGradingAutosave() {
+    clearTimeout(autosaveState.timer);
+    autosaveState.timer = null;
+    autosaveState.path = null;
+}
+
+// Steady activity keeps pushing the save back, but never by more than this.
+const AUTOSAVE_MAX_WAIT_MS = 5000;
+
+function scheduleAutosave(delay = AUTOSAVE_DELAY_MS) {
+    if (!autosaveState.path) return;
+    const now = Date.now();
+    if (autosaveState.timer) {
+        clearTimeout(autosaveState.timer);
+        delay = Math.min(delay, Math.max(0, autosaveState.firstScheduledAt + AUTOSAVE_MAX_WAIT_MS - now));
+    } else {
+        autosaveState.firstScheduledAt = now;
+    }
+    autosaveState.timer = setTimeout(() => {
+        autosaveState.timer = null;
+        runAutosave();
+    }, delay);
+}
+
+async function runAutosave() {
+    if (!autosaveState.path) return;
+    if (autosaveState.inFlight) {
+        // A change landed during a save: save again once this one finishes.
+        try { await autosaveState.inFlight; } catch (_) {}
+        return runAutosave();
+    }
+    const path = autosaveState.path;
+    const body = gradingDataSnapshot();
+    if (body === autosaveState.lastSaved) {
+        if (!autosaveState.error) setAutosaveStatus('saved');
+        return;
+    }
+    setAutosaveStatus('saving');
+    autosaveState.inFlight = (async () => {
+        let data = {};
+        const res = await fetch(saveGradingDataUrl(path), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body,
+        });
+        try { data = await res.json(); } catch (_) { /* reported below */ }
+        if (!res.ok || data.status !== 'success') throw new Error(data.message || `HTTP ${res.status}`);
+    })();
+    try {
+        await autosaveState.inFlight;
+        if (autosaveState.path === path) {
+            autosaveState.lastSaved = body;
+            autosaveState.error = null;
+            setAutosaveStatus('saved');
+        }
+    } catch (e) {
+        autosaveState.error = e.message || String(e);
+        if (autosaveState.path === path) {
+            setAutosaveStatus('error', autosaveState.error);
+            if (!autosaveState.timer) scheduleAutosave(AUTOSAVE_RETRY_MS);
+        }
+    } finally {
+        autosaveState.inFlight = null;
+    }
+}
+
+// Save any pending change now and wait for it. Resolves true when everything is saved.
+async function flushAutosave() {
+    if (!autosaveState.path) return true;
+    clearTimeout(autosaveState.timer);
+    autosaveState.timer = null;
+    await runAutosave();
+    return !autosaveState.error && autosaveState.lastSaved === gradingDataSnapshot();
+}
+
+// Kept for the navigation code that used to save on every move: now it only schedules a save.
+function commitCurrentGradingData() {
+    scheduleAutosave();
+    return Promise.resolve();
+}
+
+// Wait for pending saves, then close the open .assn on the server. Returns false (and leaves the
+// session open) when the latest work could not be saved and the user chooses to stay.
+async function closeGradingSession({ confirmIfUnsaved = true } = {}) {
+    if (autosaveState.path) {
+        const saved = await flushAutosave();
+        if (!saved && confirmIfUnsaved) {
+            const leave = await showConfirmModal({
+                title: 'Work Not Saved',
+                message: `The latest grading changes could not be saved to the .assn file:\n\n${autosaveState.error || 'Unknown error.'}\n\nLeave anyway and lose them?`,
+                confirmLabel: 'Leave Anyway',
+                cancelLabel: 'Stay',
+            });
+            if (!leave) return false;
+        }
+        endGradingAutosave();
+    }
+    try {
+        await fetch('/api/close_grading_session', { method: 'POST' });
+    } catch (_) {
+        /* the server closes it on exit anyway */
+    }
+    archiveSessionOpen = false;
+    return true;
+}
+
+function initGradingAutosave() {
+    const onActivity = () => {
+        if (autosaveState.path) scheduleAutosave();
+    };
+    // Capture phase, so handlers that stop propagation still count.
+    for (const type of ['input', 'change', 'click', 'keyup', 'drop']) {
+        document.addEventListener(type, onActivity, true);
+    }
+    // Leaving or reloading the page: send the latest data and let go of the file in one request,
+    // so the server does not keep the .assn open for a page that is gone (Process Scans refuses to
+    // add a batch to a file open in grading).
+    window.addEventListener('pagehide', () => {
+        try {
+            if (autosaveState.path) {
+                const path = autosaveState.path;
+                const body = gradingDataSnapshot();
+                if (body !== autosaveState.lastSaved) {
+                    navigator.sendBeacon(`${saveGradingDataUrl(path)}&close=1`, new Blob([body], { type: 'text/plain' }));
+                } else {
+                    navigator.sendBeacon(`/api/close_grading_session?assn_file=${encodeURIComponent(path)}`);
+                }
+            } else if (archiveSessionOpen && typeof processedAssnPath === 'function' && processedAssnPath()) {
+                // Verify Scans' session.
+                navigator.sendBeacon(`/api/close_grading_session?assn_file=${encodeURIComponent(processedAssnPath())}`);
+            }
+        } catch (_) { /* nothing more can be done while unloading */ }
+    });
+}
+initGradingAutosave();
 
 function getStatusIconSrc(isComplete) {
     return isComplete ? GREEN_CHECK_SVG : ORANGE_CIRCLE_SVG;
@@ -234,7 +416,7 @@ function getActiveTabCycleFields() {
         const fields = [];
         const score = document.getElementById('score-input')
             || document.querySelector('#grading-options input.score-input');
-        const feedback = document.querySelector('#grading-options textarea.feedback-input');
+        const feedback = document.querySelector('#grade-feedback-panel textarea.feedback-input');
         if (score) fields.push(score);
         if (feedback) fields.push(feedback);
         const sentinel = document.getElementById('grade-focus-sentinel');

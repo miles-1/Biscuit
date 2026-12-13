@@ -43,3 +43,16 @@
   ..extra_args,
   ..option_args,
 )
+
+// The example view hides the answer, so show it below the question for checking.
+// The raw answer is checked, since the evaluated one is content even when the text was empty.
+#let raw_answer = m_q.at("correct_answer", default: none)
+#let has_answer = if type(raw_answer) == array { raw_answer.any(a => type(a) == str and a.trim() != "") } else { type(raw_answer) == str and raw_answer.trim() != "" }
+#if not is_key and q_type in ("fill_blank", "essay") and has_answer {
+  v(4pt)
+  line(length: 100%, stroke: 0.4pt + luma(60%))
+  v(2pt, weak: true)
+  text(8pt, red, strong[Correct answer:])
+  h(4pt)
+  if type(correct_answer) == array { correct_answer.join([, ]) } else { correct_answer }
+}

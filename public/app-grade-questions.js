@@ -1,5 +1,6 @@
 // Grade Assignments - Input Grades step: per-question/per-assn navigation, answer scoring, the
-// bubble/rubric/manual-score UI, and saving the finished work back to the archive.
+// bubble/rubric/manual-score UI, and exporting the finished work. Changes auto-save into the .assn
+// through scheduleAutosave() (app-grade-shared.js).
 
 function studentFirstName(fullName) {
     if (fullName == null) return null;
@@ -213,7 +214,10 @@ function gradeTrueFalse(effective, correctAnswer, pts) {
         if (effective[i] === true && expectedTrue) correct++;
         else if (effective[i] === false && !expectedTrue) correct++;
     }
-    return (correct / effective.length) * pts;
+    if (correct === effective.length) return pts;
+    // At most 2 decimals (2 of 3 on a 1-point question = 0.67). Must match _score_from_answer in
+    // src/ServerUtils.jl, which pre-grades the same answers.
+    return Math.round((correct / effective.length) * pts * 100) / 100;
 }
 
 function makeBubble(isCorrect, detectionUnknown, isDetected, isSelected) {
@@ -365,7 +369,7 @@ function buildSvgEl(name, attrs = {}) {
     return el;
 }
 
-function attachChartTooltip(svg, tipTextFn) {
+function chartTooltipEl() {
     let tip = document.getElementById('response-chart-tooltip');
     if (!tip) {
         tip = document.createElement('div');
@@ -373,115 +377,240 @@ function attachChartTooltip(svg, tipTextFn) {
         tip.className = 'response-chart-tooltip hidden';
         document.body.appendChild(tip);
     }
-    const show = (e, text) => {
-        tip.textContent = text;
+    return tip;
+}
+
+// Any element inside the chart with a `data-tip` attribute shows that text on hover; the innermost
+// one wins, so a TF segment's tip beats its column's.
+function attachChartTooltip(svg) {
+    const tip = chartTooltipEl();
+    const hide = () => tip.classList.add('hidden');
+    svg.addEventListener('pointermove', (e) => {
+        const node = e.target.closest?.('[data-tip]');
+        if (!node || !svg.contains(node)) { hide(); return; }
+        tip.textContent = node.getAttribute('data-tip');
         tip.classList.remove('hidden');
         tip.style.left = `${e.clientX + 12}px`;
         tip.style.top = `${e.clientY + 12}px`;
+    });
+    svg.addEventListener('pointerleave', hide);
+}
+
+// `42% (21 / 50)`
+function formatPctCount(count, graded) {
+    const pct = graded > 0 ? (100 * count) / graded : 0;
+    return `${formatChartTick(pct)}% (${count} / ${graded})`;
+}
+
+// Geometry shared by every response chart: n category slots across the plot, a percent scale
+// from 0 to maxY, and `graded` people behind 100%.
+function makeChartFrame(n, maxY, graded) {
+    const W = 230, H = 112;
+    const padL = 30, padR = 24, padT = 8, padB = 18;
+    const f = {
+        W, H, n, maxY, graded,
+        left: padL, right: W - padR, top: padT, bottom: H - padB,
+        plotW: W - padL - padR, plotH: H - padT - padB,
+        gap: 2,
     };
-    const hide = () => tip.classList.add('hidden');
-    svg.querySelectorAll('[data-tip]').forEach((node) => {
-        node.addEventListener('pointerenter', (e) => show(e, tipTextFn(node)));
-        node.addEventListener('pointermove', (e) => show(e, tipTextFn(node)));
-        node.addEventListener('pointerleave', hide);
+    f.slotW = f.plotW / Math.max(1, n);
+    f.barW = Math.max(2, f.slotW - f.gap);
+    f.slotX = (i) => f.left + i * f.slotW;
+    f.barX = (i) => f.slotX(i) + f.gap / 2;
+    f.y = (pct) => f.bottom - f.plotH * (pct / maxY);
+    f.svg = buildSvgEl('svg', { class: 'response-chart', viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+    return f;
+}
+
+// Left axis: % of graded responses. Right axis: number of people at the same heights, labelled
+// only where that number is whole.
+function drawChartAxes(f, yTicks) {
+    const { svg } = f;
+    for (const yt of yTicks) {
+        const y = f.y(yt);
+        svg.appendChild(buildSvgEl('line', {
+            x1: f.left, y1: y, x2: f.right, y2: y,
+            stroke: 'currentColor', 'stroke-width': 0.5, opacity: 0.25,
+        }));
+        const pctLabel = buildSvgEl('text', { x: f.left - 3, y: y + 3, 'text-anchor': 'end', 'font-size': 8, fill: 'currentColor' });
+        pctLabel.textContent = `${formatChartTick(yt)}%`;
+        svg.appendChild(pctLabel);
+        if (f.graded > 0) {
+            const count = (yt / 100) * f.graded;
+            if (Math.abs(count - Math.round(count)) < 1e-9) {
+                const countLabel = buildSvgEl('text', { x: f.right + 3, y: y + 3, 'text-anchor': 'start', 'font-size': 8, fill: 'currentColor' });
+                countLabel.textContent = String(Math.round(count));
+                svg.appendChild(countLabel);
+            }
+        }
+    }
+    const axis = (x1, y1, x2, y2) => svg.appendChild(buildSvgEl('line', { x1, y1, x2, y2, stroke: 'currentColor', 'stroke-width': 1 }));
+    axis(f.left, f.top, f.left, f.bottom);
+    axis(f.right, f.top, f.right, f.bottom);
+    axis(f.left, f.bottom, f.right, f.bottom);
+}
+
+// One invisible full-height rect per category; hovering it tints the column and shows its tip.
+// Returns the column groups so bars can be drawn inside them (keeping the column hovered).
+function drawHoverColumns(f, tips) {
+    return tips.map((tipText, i) => {
+        // The tip sits on the group so the bars inside it show it too.
+        const g = buildSvgEl('g', { class: 'chart-col', 'data-tip': tipText });
+        g.appendChild(buildSvgEl('rect', {
+            class: 'chart-col-hl',
+            x: f.slotX(i), y: f.top, width: f.slotW, height: f.plotH,
+        }));
+        f.svg.appendChild(g);
+        return g;
     });
 }
 
-function renderBarChartSvg({ values, labels, correctSet, tipKind, tipLabels }) {
-    const W = 175, H = 100;
-    const padL = 28, padR = 6, padT = 8, padB = 18;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-    const svg = buildSvgEl('svg', { class: 'response-chart', viewBox: `0 0 ${W} ${H}`, width: W, height: H });
-    const n = values.length;
-    if (!n) return svg;
-    const dataMax = Math.max(0, ...values.map(Number).filter(Number.isFinite));
-    const { maxY, ticks: yTicks } = nicePercentAxis(dataMax, 5);
-
-    // axes
-    svg.appendChild(buildSvgEl('line', { x1: padL, y1: padT, x2: padL, y2: padT + plotH, stroke: 'currentColor', 'stroke-width': 1 }));
-    svg.appendChild(buildSvgEl('line', { x1: padL, y1: padT + plotH, x2: padL + plotW, y2: padT + plotH, stroke: 'currentColor', 'stroke-width': 1 }));
-
-    for (const yt of yTicks) {
-        const y = padT + plotH * (1 - yt / maxY);
-        svg.appendChild(buildSvgEl('line', {
-            x1: padL, y1: y, x2: padL + plotW, y2: y,
-            stroke: 'currentColor', 'stroke-width': 0.5, opacity: 0.25,
-        }));
-        const t = buildSvgEl('text', {
-            x: padL - 3, y: y + 3, 'text-anchor': 'end', 'font-size': 8, fill: 'currentColor',
-        });
-        t.textContent = `${formatChartTick(yt)}%`;
-        svg.appendChild(t);
-    }
-
-    const gap = 2;
-    const barW = Math.max(2, (plotW - gap * (n + 1)) / n);
+function drawBars(f, cols, values, correctSet) {
     values.forEach((v, i) => {
-        const h = plotH * (Number(v) / maxY);
-        const x = padL + gap + i * (barW + gap);
-        const y = padT + plotH - h;
-        const isCorrect = correctSet && correctSet.has(i);
-        const rect = buildSvgEl('rect', {
-            x, y, width: barW, height: Math.max(0, h),
-            class: isCorrect ? 'response-bar correct' : 'response-bar',
-            'data-tip': '1',
-            'data-i': i,
-            'data-v': v,
-            'data-tip-label': tipLabels?.[i] ?? labels[i] ?? '',
-        });
-        svg.appendChild(rect);
-        const lx = x + barW / 2;
-        const lab = buildSvgEl('text', {
-            x: lx, y: H - 4, 'text-anchor': 'middle', 'font-size': 8, fill: 'currentColor',
-        });
-        lab.textContent = String(labels[i] ?? '');
-        svg.appendChild(lab);
+        const h = Math.max(0, f.plotH * (Number(v) / f.maxY));
+        cols[i].appendChild(buildSvgEl('rect', {
+            x: f.barX(i), y: f.bottom - h, width: f.barW, height: h,
+            class: correctSet?.has(i) ? 'response-bar correct' : 'response-bar',
+        }));
     });
+}
 
-    attachChartTooltip(svg, (node) => {
-        const i = Number(node.getAttribute('data-i'));
-        const v = Number(node.getAttribute('data-v'));
-        const tipLabel = node.getAttribute('data-tip-label') || '';
-        if (tipKind === 'mc') {
-            return `Master Option Number: ${i + 1}\nPercent Response: ${formatChartTick(v)}%`;
-        }
-        if (tipKind === 'tf') {
-            return `Master Statement Number: ${i + 1}\nPercent Response: ${formatChartTick(v)}%`;
-        }
-        return `Score: ${tipLabel}\nPercent: ${formatChartTick(v)}%`;
+// Small grey "×" just above the x-axis for categories no one chose.
+function drawEmptyMarks(f, cols, counts) {
+    const r = 2.5;
+    counts.forEach((c, i) => {
+        if (c !== 0) return;
+        const cx = f.barX(i) + f.barW / 2;
+        const cy = f.bottom - r - 2;
+        const mark = buildSvgEl('path', {
+            class: 'response-empty-mark',
+            d: `M${cx - r} ${cy - r}L${cx + r} ${cy + r}M${cx + r} ${cy - r}L${cx - r} ${cy + r}`,
+        });
+        cols[i].appendChild(mark);
     });
-    return svg;
+}
+
+function drawXLabels(f, labels) {
+    labels.forEach((label, i) => {
+        if (!label) return;
+        const t = buildSvgEl('text', {
+            x: f.barX(i) + f.barW / 2, y: f.H - 4, 'text-anchor': 'middle', 'font-size': 8, fill: 'currentColor',
+        });
+        t.textContent = String(label);
+        f.svg.appendChild(t);
+    });
+}
+
+// TF: one stack per statement, F at the bottom, T in the middle, NA (the rest) on top.
+// segs[i] = [{ key, pct, kind: '' | 'correct' | 'na', tip }...] bottom to top.
+function drawStackedBars(f, cols, segs) {
+    segs.forEach((stack, i) => {
+        let base = 0;
+        for (const seg of stack) {
+            if (!(seg.pct > 0)) continue;
+            const y0 = f.y(base);
+            const y1 = f.y(base + seg.pct);
+            base += seg.pct;
+            const h = y0 - y1;
+            const isOutline = seg.kind === 'na';
+            // Inset outlines by half the stroke so the dotted border stays inside the segment;
+            // leave a hairline above filled segments so two grey ones (no key) stay apart.
+            const inset = isOutline ? 0.5 : 0;
+            const topGap = !isOutline && h > 2 ? 0.75 : 0;
+            cols[i].appendChild(buildSvgEl('rect', {
+                x: f.barX(i) + inset, y: y1 + inset + topGap,
+                width: Math.max(0, f.barW - 2 * inset), height: Math.max(0, h - 2 * inset - topGap),
+                class: `response-bar ${seg.kind}`, 'data-tip': seg.tip,
+            }));
+            const minW = seg.key.length > 1 ? 10 : 6;
+            if (h >= 10 && f.barW >= minW) {
+                const t = buildSvgEl('text', {
+                    x: f.barX(i) + f.barW / 2, y: (y0 + y1) / 2 + 2.5,
+                    'text-anchor': 'middle', 'font-size': 7, class: `response-seg-label ${seg.kind}`,
+                });
+                t.textContent = seg.key;
+                cols[i].appendChild(t);
+            }
+        }
+    });
+}
+
+// Histogram: dotted red line at the mean score. Bars are labelled by their lower edge at their
+// centre, so that is where each edge score sits (the last bar, maxPoints, lands on its centre too).
+function drawAverageLine(f, spec, mean) {
+    const clamped = Math.min(spec.maxPoints, Math.max(0, mean));
+    const x = f.barX(0) + f.barW / 2 + (clamped / spec.width) * f.slotW;
+    const tipText = `Average: ${formatChartTick(mean)}`;
+    f.svg.appendChild(buildSvgEl('line', { class: 'response-avg-line', x1: x, y1: f.top, x2: x, y2: f.bottom }));
+    f.svg.appendChild(buildSvgEl('line', { class: 'response-avg-hit', x1: x, y1: f.top, x2: x, y2: f.bottom, 'data-tip': tipText }));
 }
 
 function renderMcTfResponseChart(qId, qType, numOptions, masterCorrect) {
     const graded = collectGradedAssnItems(qId);
-    const counts = Array(numOptions).fill(0);
-    for (const item of graded) {
-        syncMasterAnswer(item, qType, numOptions);
-        if (qType === 'multiple_choice') {
-            const sm = item.master_answer;
-            if (Number.isInteger(sm) && sm >= 0 && sm < numOptions) counts[sm] += 1;
-        } else {
-            const sm = item.master_answer;
-            if (!Array.isArray(sm)) continue;
-            for (let m = 0; m < numOptions; m++) {
-                if (sm[m] === true) counts[m] += 1;
-            }
-        }
-    }
-    const n = graded.length || 1;
-    const values = counts.map((c) => (100 * c) / n);
-    const labels = Array.from({ length: numOptions }, (_, i) => String(i + 1));
+    const nGraded = graded.length;
     const correctSet = new Set();
     if (Array.isArray(masterCorrect)) masterCorrect.forEach((i) => correctSet.add(Number(i)));
     else if (Number.isInteger(masterCorrect)) correctSet.add(masterCorrect);
-    return renderBarChartSvg({
-        values,
-        labels,
-        correctSet: masterCorrect == null ? null : correctSet,
-        tipKind: qType === 'multiple_choice' ? 'mc' : 'tf',
+    const hasKey = masterCorrect != null;
+    const labels = Array.from({ length: numOptions }, (_, i) => String(i + 1));
+    const pctOf = (c) => (nGraded > 0 ? (100 * c) / nGraded : 0);
+
+    if (qType === 'multiple_choice') {
+        const counts = Array(numOptions).fill(0);
+        for (const item of graded) {
+            syncMasterAnswer(item, qType, numOptions);
+            const sm = item.master_answer;
+            if (Number.isInteger(sm) && sm >= 0 && sm < numOptions) counts[sm] += 1;
+        }
+        const values = counts.map(pctOf);
+        const { maxY, ticks } = nicePercentAxis(Math.max(0, ...values), 5);
+        const f = makeChartFrame(numOptions, maxY, nGraded);
+        drawChartAxes(f, ticks);
+        const cols = drawHoverColumns(f, counts.map((c, i) =>
+            `Master Option Number: ${i + 1}\nPercent Response: ${formatPctCount(c, nGraded)}`));
+        drawBars(f, cols, values, hasKey ? correctSet : null);
+        if (nGraded > 0) drawEmptyMarks(f, cols, counts);
+        drawXLabels(f, labels);
+        attachChartTooltip(f.svg);
+        return f.svg;
+    }
+
+    // True/false: count True, False and everything else per statement.
+    const tCount = Array(numOptions).fill(0);
+    const fCount = Array(numOptions).fill(0);
+    for (const item of graded) {
+        syncMasterAnswer(item, qType, numOptions);
+        const sm = item.master_answer;
+        if (!Array.isArray(sm)) continue;
+        for (let m = 0; m < numOptions; m++) {
+            if (sm[m] === true) tCount[m] += 1;
+            else if (sm[m] === false) fCount[m] += 1;
+        }
+    }
+    const naCount = tCount.map((t, m) => Math.max(0, nGraded - t - fCount[m]));
+    const { maxY, ticks } = nicePercentAxis(100, 5);
+    const f = makeChartFrame(numOptions, maxY, nGraded);
+    drawChartAxes(f, ticks);
+    const head = (m) => `Master Statement Number: ${m + 1}`;
+    const cols = drawHoverColumns(f, labels.map((_, m) => [
+        head(m),
+        `True: ${formatPctCount(tCount[m], nGraded)}`,
+        `False: ${formatPctCount(fCount[m], nGraded)}`,
+        `NA: ${formatPctCount(naCount[m], nGraded)}`,
+    ].join('\n')));
+    const segs = labels.map((_, m) => {
+        const trueIsCorrect = hasKey && correctSet.has(m);
+        const falseIsCorrect = hasKey && !correctSet.has(m);
+        return [
+            { key: 'F', pct: pctOf(fCount[m]), kind: falseIsCorrect ? 'correct' : '', tip: `${head(m)}\nFalse: ${formatPctCount(fCount[m], nGraded)}` },
+            { key: 'T', pct: pctOf(tCount[m]), kind: trueIsCorrect ? 'correct' : '', tip: `${head(m)}\nTrue: ${formatPctCount(tCount[m], nGraded)}` },
+            { key: 'NA', pct: pctOf(naCount[m]), kind: 'na', tip: `${head(m)}\nNA: ${formatPctCount(naCount[m], nGraded)}` },
+        ];
     });
+    drawStackedBars(f, cols, segs);
+    drawXLabels(f, labels);
+    attachChartTooltip(f.svg);
+    return f.svg;
 }
 
 function renderScoreHistogramChart(qId, maxPoints) {
@@ -490,50 +619,63 @@ function renderScoreHistogramChart(qId, maxPoints) {
         .filter((p) => typeof p === 'number' && Number.isFinite(p));
     const spec = computeHistogramSpec(scores, maxPoints);
     if (!spec) return null;
-    const n = spec.graded || 1;
-    const values = spec.counts.map((c) => (100 * c) / n);
-    const tipLabels = values.map((_, i) => {
+    const nGraded = spec.graded;
+    const values = spec.counts.map((c) => (100 * c) / nGraded);
+    const binLabels = values.map((_, i) => {
         const lo = spec.edges[i];
         if (i === spec.nBins - 1) return formatChartTick(lo);
         return `${formatChartTick(lo)}–${formatChartTick(spec.edges[i + 1])}`;
     });
-    // Label each bar by its lower edge (last bar = max score).
+    // Label each bar by its lower edge (last bar = max score), at most 5 labels.
     const labels = spec.edges.map((lo) => formatChartTick(lo));
-    // At most 5 x-axis labels; blank the rest.
     if (spec.nBins > 5) {
         const keep = new Set(pickAxisTicks(0, spec.nBins - 1, 5).map((v) => Math.round(v)));
         for (let i = 0; i < labels.length; i++) {
             if (!keep.has(i)) labels[i] = '';
         }
     }
-    return renderBarChartSvg({
-        values,
-        labels,
-        tipLabels,
-        correctSet: null,
-        tipKind: 'hist',
-    });
+    const { maxY, ticks } = nicePercentAxis(Math.max(0, ...values), 5);
+    const f = makeChartFrame(spec.nBins, maxY, nGraded);
+    drawChartAxes(f, ticks);
+    const cols = drawHoverColumns(f, spec.counts.map((c, i) =>
+        `Score: ${binLabels[i]}\nPercent: ${formatPctCount(c, nGraded)}`));
+    drawBars(f, cols, values, null);
+    drawXLabels(f, labels);
+    const mean = scores.reduce((acc, s) => acc + Number(s), 0) / scores.length;
+    drawAverageLine(f, spec, mean);
+    attachChartTooltip(f.svg);
+    return f.svg;
 }
 
 function mountResponseChart(hostEl, chartSvg) {
     if (!hostEl) return;
     hostEl.innerHTML = '';
+    // A chart replaced under the pointer never gets its pointerleave.
+    document.getElementById('response-chart-tooltip')?.classList.add('hidden');
     if (chartSvg) hostEl.appendChild(chartSvg);
 }
 
-function refreshScoreHistogram(optContainer, qId, maxPoints) {
-    if (!(Number(maxPoints) > 0) || !optContainer) return;
+// Fill-in-the-blank/Essay: the correct answer (main slot) with the score histogram to its right,
+// or above it when the pane is too narrow (see .grade-stats-row in style.css).
+function ensureScoreStatsRow(optContainer) {
     let row = optContainer.querySelector('.grade-stats-row.score-hist-row');
     if (!row) {
         row = document.createElement('div');
         row.className = 'grade-stats-row score-hist-row';
+        const main = document.createElement('div');
+        main.className = 'grade-stats-main';
         const host = document.createElement('div');
         host.className = 'response-chart-host score-hist';
-        row.appendChild(host);
+        row.append(main, host);
         optContainer.insertBefore(row, optContainer.firstChild);
     }
-    const host = row.querySelector('.response-chart-host');
-    mountResponseChart(host, renderScoreHistogramChart(qId, maxPoints));
+    return row;
+}
+
+function refreshScoreHistogram(optContainer, qId, maxPoints) {
+    if (!(Number(maxPoints) > 0) || !optContainer) return;
+    const row = ensureScoreStatsRow(optContainer);
+    mountResponseChart(row.querySelector('.response-chart-host'), renderScoreHistogramChart(qId, maxPoints));
 }
 
 function renderBubbleLegend(bubbleContainer) {
@@ -608,6 +750,7 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
         delete currentItem.is_graded;
     }
     syncMasterAnswer(currentItem, qType, numOptions);
+    scheduleAutosave();
     updateGradeDropdowns();
 
     let scoreEl = optContainer.querySelector('.score-container');
@@ -616,8 +759,13 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
     const bubbleContainer = document.createElement('div');
     bubbleContainer.classList.add('bubble-container');
 
+    // Bubbles (legend on top) with the response chart to their right, or above them when the pane
+    // is too narrow (see .grade-stats-row in style.css).
     const statsRow = document.createElement('div');
     statsRow.classList.add('grade-stats-row');
+    const bubbleMain = document.createElement('div');
+    bubbleMain.classList.add('grade-stats-main', 'bubble-main');
+    renderBubbleLegend(bubbleMain);
     const chartHost = document.createElement('div');
     chartHost.classList.add('response-chart-host');
     const qId = questionIds[currentQIndex];
@@ -625,10 +773,7 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
     // Participation (no points) still gets a chart; bars stay grey when there is no key.
     const masterCorrect = points > 0 ? (masterQ?.correct_answer ?? null) : null;
     mountResponseChart(chartHost, renderMcTfResponseChart(qId, qType, numOptions, masterCorrect));
-    statsRow.appendChild(chartHost);
-    const legendWrap = document.createElement('div');
-    renderBubbleLegend(legendWrap);
-    statsRow.appendChild(legendWrap);
+    statsRow.append(bubbleMain, chartHost);
     bubbleContainer.appendChild(statsRow);
 
     const perm = getOptionPermutation(currentItem, numOptions);
@@ -643,13 +788,13 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
             };
             row.appendChild(circle);
             row.appendChild(document.createTextNode(`Master Option ${perm[k] + 1}`));
-            bubbleContainer.appendChild(row);
+            bubbleMain.appendChild(row);
         }
     } else if (qType === 'true_false') {
         const hr = document.createElement('div');
         hr.style.display = 'flex'; hr.style.gap = '20px';
         hr.innerHTML = `<span style="width:20px;text-align:center;">T</span><span style="width:20px;text-align:center;">F</span>`;
-        bubbleContainer.appendChild(hr);
+        bubbleMain.appendChild(hr);
         for (let k = 0; k < numOptions; k++) {
             const detectionUnknown = detected[k] === "unknown";
             const row = document.createElement('div');
@@ -667,7 +812,7 @@ function renderBubbles(optContainer, qType, currentItem, pts, numOptions) {
             row.appendChild(tCircle);
             row.appendChild(fCircle);
             row.appendChild(document.createTextNode(`Master Statement ${perm[k] + 1}`));
-            bubbleContainer.appendChild(row);
+            bubbleMain.appendChild(row);
         }
     }
     optContainer.insertBefore(bubbleContainer, scoreEl);
@@ -982,6 +1127,14 @@ function renderTypedCorrectAnswer(assnId, qId, currentItem) {
     return block;
 }
 
+// The divider between the grading panel and the feedback panel below it (app-panes.js).
+initStackDivider({
+    divider: document.getElementById('grade-feedback-divider'),
+    panel: document.getElementById('grade-feedback-panel'),
+    above: document.getElementById('grade-right-top'),
+    key: 'grade.feedback',
+});
+
 async function renderGradeStep() {
     updateGradeDropdowns();
     const { masterQ, assns } = questionsMap[questionIds[currentQIndex]];
@@ -1004,10 +1157,6 @@ async function renderGradeStep() {
         note.textContent = 'Participation question: any answer receives full credit; unanswered scores 0.';
         infoEl.appendChild(note);
     }
-    if (qType === 'fill_blank' || qType === 'essay') {
-        const answerBlock = renderTypedCorrectAnswer(currentAssnIdForQ, questionIds[currentQIndex], currentItem);
-        if (answerBlock) infoEl.appendChild(answerBlock);
-    }
     setAssnScan(currentAssnIdForQ, currentItem.page, currentItem.q_height, false, currentItem.layout_q_frac).catch(err => {
         console.error(err);
         showMessageModal({
@@ -1018,6 +1167,10 @@ async function renderGradeStep() {
     
     const optContainer = document.getElementById('grading-options');
     optContainer.innerHTML = '';
+    if (qType === 'fill_blank' || qType === 'essay') {
+        const answerBlock = renderTypedCorrectAnswer(currentAssnIdForQ, questionIds[currentQIndex], currentItem);
+        if (answerBlock) ensureScoreStatsRow(optContainer).querySelector('.grade-stats-main').appendChild(answerBlock);
+    }
 
     // Set by the score-by-input branch below; the feedback box calls it so `(-N)` markers can drive
     // the score. Staying null means this question type has no such field and ignores the markers.
@@ -1224,10 +1377,7 @@ async function renderGradeStep() {
         }
     }
 
-    const divider = document.createElement('hr');
-    divider.classList.add('grade-divider');
-    optContainer.appendChild(divider);
-
+    // Feedback lives in its own panel below the grading options (every question type has it).
     const qId = questionIds[currentQIndex];
     const feedbackWrap = document.createElement('div');
     feedbackWrap.classList.add("feedback-container")
@@ -1246,6 +1396,7 @@ async function renderGradeStep() {
     };
     feedbackInput.oninput = (e) => {
         currentItem.feedback = e.target.value;
+        scheduleAutosave();
         if (applyFeedbackDeductions) applyFeedbackDeductions(e.target.value);
         adjustFeedbackHeight();
     };
@@ -1263,21 +1414,44 @@ async function renderGradeStep() {
         if (typed === null) return;
         const text = typed.trim();
         if (text === "") return;
-        const templates = ensureFeedbackTemplates();
-        if (!Array.isArray(templates[qId])) templates[qId] = [];
-        if (!templates[qId].includes(text)) {
-            templates[qId].push(text);
-            renderFeedbackTemplateList(templateList, qId, feedbackInput, currentItem);
+        const current = questionTemplates(qId);
+        if (flattenTemplates(current).includes(text)) return;
+        if (templateGroupingOn(qId)) {
+            // New templates join the last group, or start one when there are none.
+            const groups = templatesAreGrouped(current) ? current : [];
+            if (groups.length) groups[groups.length - 1].push(text);
+            else groups.push([text]);
+            setQuestionTemplates(qId, groups);
+        } else {
+            setQuestionTemplates(qId, [...current, text]);
         }
+        scheduleAutosave();
+        renderFeedbackTemplateList(templateList, qId, feedbackInput, currentItem);
     };
+
+    // The data's shape (flat list or list of groups) records whether grouping is on.
+    const groupToggle = document.createElement('label');
+    groupToggle.classList.add('feedback-template-group-toggle');
+    const groupCheckbox = document.createElement('input');
+    groupCheckbox.type = 'checkbox';
+    groupCheckbox.checked = templateGroupingOn(qId);
+    groupCheckbox.onchange = () => {
+        setTemplateGrouping(qId, groupCheckbox.checked);
+        renderFeedbackTemplateList(templateList, qId, feedbackInput, currentItem);
+    };
+    groupToggle.append(groupCheckbox, ' Group templates');
+
+    const templateActions = document.createElement('div');
+    templateActions.classList.add('feedback-template-actions');
+    templateActions.append(saveTemplateBtn, groupToggle);
 
     const templateList = document.createElement('div');
     templateList.classList.add('feedback-template-list');
     renderFeedbackTemplateList(templateList, qId, feedbackInput, currentItem);
 
-    feedbackWrap.appendChild(saveTemplateBtn);
+    feedbackWrap.appendChild(templateActions);
     feedbackWrap.appendChild(templateList);
-    optContainer.appendChild(feedbackWrap);
+    document.getElementById('grade-feedback-panel').replaceChildren(feedbackWrap);
     adjustFeedbackHeight();
 
     // Empty manual score → focus it; otherwise stay in nav mode (sentinel).
@@ -1298,109 +1472,340 @@ function ensureFeedbackTemplates() {
     return gradingData["feedback-templates"];
 }
 
-function clearTemplateDropMarkers(listEl) {
-    listEl.querySelectorAll('.drop-before, .drop-after').forEach((el) => {
-        el.classList.remove('drop-before', 'drop-after');
+// A question's templates are either a flat list of strings (grouping off) or a list of groups,
+// each a list of strings (grouping on). Groups are only visual: they never change how a template
+// applies.
+function templatesAreGrouped(value) {
+    return Array.isArray(value) && value.length > 0 && Array.isArray(value[0]);
+}
+
+const isTemplateText = (t) => typeof t === 'string' && t.trim() !== '';
+
+// Drops empty strings and empty groups, keeping the shape. Stray items of the other shape are
+// folded in: a string in a grouped list becomes a group of one, a group in a flat list is flattened.
+function normalizeTemplates(value) {
+    if (!Array.isArray(value)) return [];
+    if (templatesAreGrouped(value)) {
+        return value
+            .map((g) => (Array.isArray(g) ? g : [g]).filter(isTemplateText))
+            .filter((g) => g.length > 0);
+    }
+    return value.flat().filter(isTemplateText);
+}
+
+function flattenTemplates(value) {
+    return normalizeTemplates(value).flat();
+}
+
+// Grouping turned on for a question that has no templates yet. The empty list cannot record it,
+// so it lasts only for this session (until the first template is added).
+const templateGroupingPending = new Set();
+
+function questionTemplates(qId) {
+    return normalizeTemplates(ensureFeedbackTemplates()[qId]);
+}
+
+function setQuestionTemplates(qId, value) {
+    const templates = ensureFeedbackTemplates();
+    const normalized = normalizeTemplates(value);
+    if (normalized.length) {
+        templates[qId] = normalized;
+        if (templatesAreGrouped(normalized)) templateGroupingPending.delete(qId);
+    } else {
+        // Keep the checkbox on for this session when the last grouped template goes.
+        if (templatesAreGrouped(templates[qId])) templateGroupingPending.add(qId);
+        delete templates[qId];
+    }
+}
+
+function templateGroupingOn(qId) {
+    return templatesAreGrouped(questionTemplates(qId)) || templateGroupingPending.has(qId);
+}
+
+// On: one group holding every template. Off: the groups flattened in order (they are gone after).
+function setTemplateGrouping(qId, on) {
+    const flat = flattenTemplates(ensureFeedbackTemplates()[qId]);
+    templateGroupingPending.delete(qId);
+    if (on && flat.length === 0) templateGroupingPending.add(qId);
+    setQuestionTemplates(qId, on && flat.length ? [flat] : flat);
+    scheduleAutosave();
+}
+
+function pickFeedbackTemplatesSource() {
+    pickFile('grade-import-templates', ['.assn']);
+    setFilePickerTitle('Import Feedback Templates From .assn');
+}
+
+// Merge another .assn's templates into this one: each question keeps its own templates first,
+// then gains any from the other file it doesn't already have. Nothing is removed.
+async function importFeedbackTemplatesFromPath(path) {
+    let data = {};
+    try {
+        const res = await fetch('/api/read_feedback_templates', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ assn_file: path }),
+        });
+        data = await res.json();
+    } catch (e) {
+        data = { status: 'error', message: e.message || String(e) };
+    }
+    if (data.status !== 'success') {
+        showMessageModal({ title: 'Templates Not Imported', message: data.message || 'Could not read that .assn file.' });
+        return;
+    }
+    const incoming = data.templates || {};
+    if (!data.same_master) {
+        const ok = await showConfirmModal({
+            title: 'Different Assignment?',
+            message: 'That .assn was made from a different master.json than this one, so its question '
+                + 'numbers may not match. Import its templates anyway?',
+            confirmLabel: 'Import Anyway',
+            cancelLabel: 'Cancel',
+        });
+        if (!ok) return;
+    }
+    let added = 0;
+    const touched = new Set();
+    for (const [qId, list] of Object.entries(incoming)) {
+        // The source may be either shape; new templates take this question's current shape.
+        const current = questionTemplates(qId);
+        const have = new Set(flattenTemplates(current));
+        const fresh = [];
+        for (const text of flattenTemplates(list)) {
+            if (have.has(text)) continue;
+            have.add(text);
+            fresh.push(text);
+        }
+        if (!fresh.length) continue;
+        if (templateGroupingOn(qId)) {
+            setQuestionTemplates(qId, [...(templatesAreGrouped(current) ? current : []), fresh]);
+        } else {
+            setQuestionTemplates(qId, [...current, ...fresh]);
+        }
+        added += fresh.length;
+        touched.add(qId);
+    }
+    if (added) scheduleAutosave();
+    if (!gradeStep2.classList.contains('hidden') && questionIds.length) renderGradeStep();
+    showMessageModal({
+        title: 'Templates Imported',
+        message: added
+            ? `Added ${added} template(s) across ${touched.size} question(s). They are saved automatically.`
+            : 'No new templates: this .assn already has every template from that file.',
     });
+}
+
+function clearTemplateDropMarkers(listEl) {
+    const marks = ['drop-before', 'drop-after', 'drop-new-group-before', 'drop-new-group-after'];
+    listEl.querySelectorAll(marks.map((m) => '.' + m).join(', ')).forEach((el) => {
+        el.classList.remove(...marks);
+    });
+}
+
+// With grouping on, a pointer this close (px) to a group's top or bottom edge, or in the gap
+// between groups, drops the template into a new group there.
+const TEMPLATE_NEW_GROUP_EDGE = 4;
+
+// Drop slot (0..items.length) for a pointer at `clientY`: slot i means "before items[i]", and
+// items.length means "after the last item". Gaps and padding count too, since the slot depends only on
+// which item midpoints lie above the pointer.
+function templateDropSlot(items, clientY) {
+    for (let i = 0; i < items.length; i++) {
+        const rect = items[i].getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) return i;
+    }
+    return items.length;
+}
+
+// Dropping an item at its own slot or the one just after it leaves the order unchanged.
+function isNoMoveDropSlot(slot, from) {
+    return slot === from || slot === from + 1;
+}
+
+// Show the drop marker for `slot`; none for a no-move slot.
+function showTemplateDropMarker(listEl, items, slot, from) {
+    clearTemplateDropMarkers(listEl);
+    if (isNoMoveDropSlot(slot, from) || items.length === 0) return;
+    if (slot < items.length) items[slot].classList.add('drop-before');
+    else items[items.length - 1].classList.add('drop-after');
 }
 
 function renderFeedbackTemplateList(listEl, qId, feedbackInput, currentItem) {
     listEl.innerHTML = '';
-    const templates = ensureFeedbackTemplates()[qId];
-    if (!Array.isArray(templates) || templates.length === 0) return;
-    const rerender = () => renderFeedbackTemplateList(listEl, qId, feedbackInput, currentItem);
-    const canReorder = templates.length > 1;
-    let dragFrom = null;
-    templates.forEach((text, index) => {
-        const item = document.createElement('div');
-        item.classList.add('feedback-template-item');
+    // The list element is reused across renders, so its handlers are assigned, not added.
+    listEl.ondragover = null;
+    listEl.ondrop = null;
+    listEl.ondragleave = null;
+    const data = questionTemplates(qId);
+    const grouped = templatesAreGrouped(data);
+    listEl.classList.toggle('grouped', grouped);
+    if (data.length === 0) return;
+    // Work on groups throughout; a flat list is one group drawn without its bar.
+    const groups = grouped ? data : [data];
+    const save = (newGroups) => {
+        setQuestionTemplates(qId, grouped ? newGroups : (newGroups[0] || []));
+        scheduleAutosave();
+        renderFeedbackTemplateList(listEl, qId, feedbackInput, currentItem);
+    };
+    // Fresh copy of the stored groups, so a stale render never edits the wrong template.
+    const currentGroups = () => {
+        const now = questionTemplates(qId);
+        if (templatesAreGrouped(now) !== grouped) return null;
+        return grouped ? now.map((g) => [...g]) : [[...now]];
+    };
+    const canReorder = groups.flat().length > 1;
+    let dragFrom = null; // { g, i }
+    const groupEls = [];
+    const itemEls = groups.map(() => []);
 
-        const body = document.createElement('div');
-        body.classList.add('feedback-template-text');
-        body.textContent = text;
-
-        // Templates are copied into the feedback when applied, so editing one leaves past uses alone.
-        const editBtn = document.createElement('button');
-        editBtn.type = 'button';
-        editBtn.classList.add('feedback-template-edit');
-        editBtn.setAttribute('aria-label', 'Edit template');
-        editBtn.textContent = '✎';
-        editBtn.onclick = async (e) => {
-            e.stopPropagation();
-            const typed = await openFeedbackTemplateModal(text);
-            if (typed === null) return;
-            const edited = typed.trim();
-            const list = ensureFeedbackTemplates()[qId];
-            if (edited === "" || !Array.isArray(list) || list[index] !== text) return;
-            if (list.some((t, i) => i !== index && t === edited)) list.splice(index, 1);
-            else list[index] = edited;
-            rerender();
-        };
-
-        const removeBtn = document.createElement('button');
-        removeBtn.type = 'button';
-        removeBtn.classList.add('feedback-template-remove');
-        removeBtn.setAttribute('aria-label', 'Delete template');
-        removeBtn.textContent = '×';
-        removeBtn.onclick = (e) => {
-            e.stopPropagation();
-            const list = ensureFeedbackTemplates()[qId];
-            if (!Array.isArray(list)) return;
-            list.splice(index, 1);
-            if (list.length === 0) delete ensureFeedbackTemplates()[qId];
-            rerender();
-        };
-
-        if (canReorder) {
-            item.draggable = true;
-            item.addEventListener('dragstart', (e) => {
-                dragFrom = index;
-                item.classList.add('dragging');
-                e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', String(index));
-            });
-            item.addEventListener('dragend', () => {
-                dragFrom = null;
-                item.classList.remove('dragging');
-                clearTemplateDropMarkers(listEl);
-            });
-            item.addEventListener('dragover', (e) => {
-                if (dragFrom === null) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'move';
-                const rect = item.getBoundingClientRect();
-                const after = e.clientY > rect.top + rect.height / 2;
-                clearTemplateDropMarkers(listEl);
-                item.classList.add(after ? 'drop-after' : 'drop-before');
-            });
-            item.addEventListener('drop', (e) => {
-                if (dragFrom === null) return;
-                e.preventDefault();
-                const rect = item.getBoundingClientRect();
-                let to = e.clientY > rect.top + rect.height / 2 ? index + 1 : index;
-                const list = ensureFeedbackTemplates()[qId];
-                const [moved] = list.splice(dragFrom, 1);
-                if (dragFrom < to) to--;
-                list.splice(to, 0, moved);
-                dragFrom = null;
-                rerender();
-            });
+    // Where a drop at `clientY` lands: { g, i } joins group g before item i; { g, newGroup: true }
+    // makes a new group before group g (g === groups.length: after the last).
+    const dropSlotAt = (clientY) => {
+        if (!grouped) return { g: 0, i: templateDropSlot(itemEls[0], clientY) };
+        for (let g = 0; g < groupEls.length; g++) {
+            const rect = groupEls[g].getBoundingClientRect();
+            if (clientY < rect.top + TEMPLATE_NEW_GROUP_EDGE) return { g, newGroup: true };
+            if (clientY <= rect.bottom - TEMPLATE_NEW_GROUP_EDGE) {
+                return { g, i: templateDropSlot(itemEls[g], clientY) };
+            }
         }
-
-        item.onclick = () => {
-            const applied = appendFeedbackTemplate(
-                feedbackInput.value,
-                applyFeedbackTemplateName(text),
-            );
-            feedbackInput.value = applied;
-            currentItem.feedback = applied;
-            // Drives the height, deduction, and syntax-highlight listeners in one go.
-            feedbackInput.dispatchEvent(new Event('input', { bubbles: true }));
+        return { g: groups.length, newGroup: true };
+    };
+    const isNoMove = (slot, from) => {
+        if (!slot.newGroup) return slot.g === from.g && isNoMoveDropSlot(slot.i, from.i);
+        // A template alone in its group, dropped as a new group right where it is.
+        return groups[from.g].length === 1 && (slot.g === from.g || slot.g === from.g + 1);
+    };
+    const showMarker = (slot, from) => {
+        clearTemplateDropMarkers(listEl);
+        if (isNoMove(slot, from)) return;
+        if (!slot.newGroup) {
+            // -2: no slot is a no-move for an item coming from another group.
+            showTemplateDropMarker(grouped ? groupEls[slot.g] : listEl, itemEls[slot.g], slot.i,
+                slot.g === from.g ? from.i : -2);
+        } else if (slot.g < groupEls.length) {
+            groupEls[slot.g].classList.add('drop-new-group-before');
+        } else {
+            groupEls[groupEls.length - 1].classList.add('drop-new-group-after');
+        }
+    };
+    if (canReorder) {
+        listEl.ondragover = (e) => {
+            if (dragFrom === null) return;
+            e.preventDefault();
+            const slot = dropSlotAt(e.clientY);
+            e.dataTransfer.dropEffect = isNoMove(slot, dragFrom) ? 'none' : 'move';
+            showMarker(slot, dragFrom);
         };
-        item.appendChild(editBtn);
-        item.appendChild(body);
-        item.appendChild(removeBtn);
-        listEl.appendChild(item);
+        listEl.ondragleave = (e) => {
+            if (e.relatedTarget && listEl.contains(e.relatedTarget)) return;
+            clearTemplateDropMarkers(listEl);
+        };
+        listEl.ondrop = (e) => {
+            if (dragFrom === null) return;
+            e.preventDefault();
+            const from = dragFrom;
+            dragFrom = null;
+            const slot = dropSlotAt(e.clientY);
+            clearTemplateDropMarkers(listEl);
+            if (isNoMove(slot, from)) return;
+            const next = currentGroups();
+            if (!next || next[from.g]?.[from.i] !== groups[from.g][from.i]) return;
+            const [moved] = next[from.g].splice(from.i, 1);
+            if (slot.newGroup) {
+                next.splice(slot.g, 0, [moved]);
+            } else {
+                let to = slot.i;
+                if (slot.g === from.g && from.i < to) to--;
+                next[slot.g].splice(to, 0, moved);
+            }
+            // Saving drops any group the move left empty.
+            save(next);
+        };
+    }
+    groups.forEach((group, g) => {
+        let groupEl = listEl;
+        if (grouped) {
+            groupEl = document.createElement('div');
+            groupEl.classList.add('feedback-template-group');
+            listEl.appendChild(groupEl);
+            groupEls.push(groupEl);
+        }
+        group.forEach((text, index) => {
+            const item = document.createElement('div');
+            item.classList.add('feedback-template-item');
+
+            const body = document.createElement('div');
+            body.classList.add('feedback-template-text');
+            body.textContent = text;
+
+            // Templates are copied into the feedback when applied, so editing one leaves past uses alone.
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.classList.add('feedback-template-edit');
+            editBtn.setAttribute('aria-label', 'Edit template');
+            editBtn.textContent = '✎';
+            editBtn.onclick = async (e) => {
+                e.stopPropagation();
+                const typed = await openFeedbackTemplateModal(text);
+                if (typed === null) return;
+                const edited = typed.trim();
+                const next = currentGroups();
+                if (edited === "" || !next || next[g]?.[index] !== text) return;
+                // Editing into a template that already exists (in any group) merges the two.
+                if (next.some((gr, gi) => gr.some((t, ti) => (gi !== g || ti !== index) && t === edited))) {
+                    next[g].splice(index, 1);
+                } else {
+                    next[g][index] = edited;
+                }
+                save(next);
+            };
+
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.classList.add('feedback-template-remove');
+            removeBtn.setAttribute('aria-label', 'Delete template');
+            removeBtn.textContent = '×';
+            removeBtn.onclick = (e) => {
+                e.stopPropagation();
+                const next = currentGroups();
+                if (!next || next[g]?.[index] !== text) return;
+                next[g].splice(index, 1);
+                save(next);
+            };
+
+            if (canReorder) {
+                item.draggable = true;
+                item.addEventListener('dragstart', (e) => {
+                    dragFrom = { g, i: index };
+                    item.classList.add('dragging');
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', text);
+                });
+                item.addEventListener('dragend', () => {
+                    dragFrom = null;
+                    item.classList.remove('dragging');
+                    clearTemplateDropMarkers(listEl);
+                });
+            }
+
+            item.onclick = () => {
+                const applied = appendFeedbackTemplate(
+                    feedbackInput.value,
+                    applyFeedbackTemplateName(text),
+                );
+                feedbackInput.value = applied;
+                currentItem.feedback = applied;
+                // Drives the height, deduction, and syntax-highlight listeners in one go.
+                feedbackInput.dispatchEvent(new Event('input', { bubbles: true }));
+            };
+            item.appendChild(editBtn);
+            item.appendChild(body);
+            item.appendChild(removeBtn);
+            groupEl.appendChild(item);
+            itemEls[g].push(item);
+        });
     });
 }
 
@@ -1816,7 +2221,13 @@ async function finishGrading() {
 
     setFinishExportLoading(true);
     try {
-        await commitCurrentGradingData();
+        if (!(await flushAutosave())) {
+            showMessageModal({
+                title: 'Work Not Saved',
+                message: `Grading work could not be saved to the .assn file, so it was not exported:\n\n${autosaveState.error || 'Unknown error.'}`,
+            });
+            return;
+        }
 
         const invalidFeedback = await findInvalidFeedback();
         if (invalidFeedback.length) {
@@ -1919,48 +2330,4 @@ async function finishGrading() {
     } finally {
         setFinishExportLoading(false);
     }
-}
-
-// Toggle the loading state on both Save Work buttons (one per grading step). Only one is visible at
-// a time, so updating both is harmless and keeps whichever is on screen in sync.
-function setSaveWorkLoading(isLoading) {
-    for (const suffix of ['assign', 'grade']) {
-        const btn = document.getElementById(`save-work-btn-${suffix}`);
-        const spinner = document.getElementById(`save-work-spinner-${suffix}`);
-        const label = document.getElementById(`save-work-label-${suffix}`);
-        if (!btn || !spinner || !label) continue;
-        btn.disabled = isLoading;
-        spinner.classList.toggle('hidden', !isLoading);
-        label.textContent = isLoading ? "Saving..." : "Save Work";
-    }
-}
-
-// Persist the current grading data into the unpacked archive (temp dir), then recompress that dir
-// back over the .assn file so the saved work is durable on disk immediately.
-async function saveWork() {
-    setSaveWorkLoading(true);
-    let message = "Work saved to .assn file.";
-    try {
-        const commitRes = await commitCurrentGradingData();
-        let commitData = {};
-        try { commitData = await commitRes.json(); } catch (e) { /* fall through to error message */ }
-        if (!commitRes.ok || commitData.status !== "success") {
-            message = commitData.message || "Failed to save work.";
-        } else {
-            const res = await fetch('/api/save_archive', { method: 'POST' });
-            let data = {};
-            try { data = await res.json(); } catch (e) { /* fall through to error message */ }
-            message = (res.ok && data.status === "success")
-                ? "Work saved to .assn file."
-                : (data.message || "Failed to save work to .assn file.");
-        }
-    } catch (e) {
-        message = "Failed to save work.";
-    } finally {
-        setSaveWorkLoading(false);
-    }
-    showMessageModal({
-        title: message.toLowerCase().includes('fail') ? 'Error' : 'Saved',
-        message,
-    });
 }

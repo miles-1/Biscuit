@@ -19,6 +19,7 @@ let builderState = {
         global_vars: DEFAULT_GLOBAL_VARS,
         single_doc_export: false,
         will_print_double_sided: true,
+        default_points: {},
         use_sections: false,
         sections: [
             {
@@ -46,14 +47,18 @@ let builderToggles = {
     intro: false,
     seed: false,
     globalVars: false,
+    defaultPoints: false,
 };
 
 let builderQuestionPreviewTimer = null;
 let builderQuestionPreviewSeq = 0;
 let builderLastQuestionPath = null;
 
+// Global Vars and Default Points share the panel under the preview, so opening one closes the other.
 function toggleTopSetting(key) {
     builderToggles[key] = !builderToggles[key];
+    if (builderToggles[key] && key === 'globalVars') builderToggles.defaultPoints = false;
+    if (builderToggles[key] && key === 'defaultPoints') builderToggles.globalVars = false;
     renderBuilderUI();
 }
 
@@ -133,6 +138,7 @@ function resetBuilderState(path = '') {
         intro: false,
         seed: false,
         globalVars: false,
+        defaultPoints: false,
     };
     builderState = {
         filePath: path,
@@ -150,6 +156,7 @@ function resetBuilderState(path = '') {
             global_vars: DEFAULT_GLOBAL_VARS,
             single_doc_export: false,
             will_print_double_sided: true,
+            default_points: {},
             use_sections: false,
             sections: [
                 {
@@ -186,6 +193,7 @@ function loadMasterDataIntoState(data, path = '') {
         intro: !!(data.intro_content && data.intro_content.trim()),
         seed: data.seed !== undefined && data.seed !== null && data.seed !== 1234,
         globalVars: randomVars.length > 0 || globalVars.trim() !== DEFAULT_GLOBAL_VARS,
+        defaultPoints: false,
     };
 
     builderState.filePath = path;
@@ -216,6 +224,7 @@ function loadMasterDataIntoState(data, path = '') {
         global_vars: globalVars,
         single_doc_export: !!data.single_doc_export,
         will_print_double_sided: data.will_print_double_sided !== undefined ? !!data.will_print_double_sided : true,
+        default_points: normalizeDefaultPoints(data.default_points),
         use_sections: hasSections,
         sections: hasSections ? questionsRaw.map((sec) => applyShuffleOverrides({
             section_title: String(sec.section_title || ''),
@@ -251,6 +260,11 @@ function buildMasterJsonPayload() {
     if (globalVars && globalVars !== DEFAULT_GLOBAL_VARS) result.global_vars = globalVars;
     result.single_doc_export = !!m.single_doc_export;
     result.will_print_double_sided = m.will_print_double_sided !== undefined ? !!m.will_print_double_sided : true;
+    const defaultPoints = normalizeDefaultPoints(m.default_points);
+    if (Object.keys(defaultPoints).length > 0) {
+        result.default_points = defaultPoints;
+        applyDefaultPoints();
+    }
 
     if (m.use_sections) {
         result.questions = (m.sections || []).map((sec) => {
@@ -417,8 +431,13 @@ function normalizeQuestionsFromData(list) {
 
 function createDefaultRandomVar(type) {
     return type === 'float'
-        ? { name: '', type: 'float', min: 0, max: 1, digits: 2 }
-        : { name: '', type: 'int', min: 1, max: 10, digits: 2 };
+        ? { name: '', type: 'float', min: 0, max: 1, digits: 2, isArray: false, length: 3 }
+        : { name: '', type: 'int', min: 1, max: 10, digits: 2, isArray: false, length: 3 };
+}
+
+function positiveIntOr(v, fallback) {
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 1 ? n : fallback;
 }
 
 function normalizeRandomVarsFromData(list) {
@@ -429,6 +448,8 @@ function normalizeRandomVarsFromData(list) {
         min: v.min,
         max: v.max,
         digits: Number.isInteger(v.digits) ? v.digits : 2,
+        isArray: v.length !== undefined && v.length !== null,
+        length: positiveIntOr(v.length, 3),
     }));
 }
 
@@ -451,6 +472,8 @@ function serializeRandomVars(list) {
             const digits = Number(v.digits);
             out.digits = Number.isInteger(digits) && digits >= 0 ? digits : 2;
         }
+        // An array var samples `length` values, each drawn like the scalar version.
+        if (v.isArray) out.length = positiveIntOr(v.length, 1);
         return out;
     });
 }
@@ -518,6 +541,7 @@ function sanitizeSingleQuestion(q) {
 }
 
 function renderBuilderUI() {
+    applyDefaultPoints();
     const container = document.getElementById('builder-form-container');
     if (!container) return;
 
@@ -597,6 +621,9 @@ function renderTopLevelSettingsHtml() {
                 <button type="button" class="builder-toggle-link ${builderToggles.globalVars ? 'active' : ''}" onclick="toggleTopSetting('globalVars')">
                     ${builderToggles.globalVars ? '−' : '+'} Global Vars
                 </button>
+                <button type="button" class="builder-toggle-link ${builderToggles.defaultPoints ? 'active' : ''}" onclick="toggleTopSetting('defaultPoints')">
+                    ${builderToggles.defaultPoints ? '−' : '+'} Default Points
+                </button>
             </div>
 
             ${builderToggles.intro ? `
@@ -620,47 +647,30 @@ function renderTopLevelSettingsHtml() {
 
 // --- Global Vars panel (bottom half of the preview pane) ---
 
-let globalVarsPanelRendered = false;
+// The same panel shows either Global Vars or Default Points; this records which one it holds.
+let globalVarsPanelRendered = null;
 
 function markGlobalVarsPanelStale() {
-    globalVarsPanelRendered = false;
+    globalVarsPanelRendered = null;
 }
 
 function syncGlobalVarsPanel() {
     const panel = document.getElementById('builder-global-vars-panel');
     if (!panel) return;
-    panel.classList.toggle('hidden', !builderToggles.globalVars);
-    document.getElementById('builder-gv-resizer').classList.toggle('hidden', !builderToggles.globalVars);
-    if (builderToggles.globalVars && !globalVarsPanelRendered) renderGlobalVarsPanel();
+    const kind = builderToggles.globalVars ? 'globalVars' : (builderToggles.defaultPoints ? 'defaultPoints' : null);
+    panel.classList.toggle('hidden', !kind);
+    document.getElementById('builder-gv-resizer').classList.toggle('hidden', !kind);
+    if (kind === 'globalVars' && globalVarsPanelRendered !== kind) renderGlobalVarsPanel();
+    if (kind === 'defaultPoints' && globalVarsPanelRendered !== kind) renderDefaultPointsPanel();
 }
 
-// Drag the divider above the panel to resize it against the preview.
-function initGlobalVarsResizer() {
-    const resizer = document.getElementById('builder-gv-resizer');
-    const panel = document.getElementById('builder-global-vars-panel');
-    const preview = document.getElementById('builder-preview-content');
-    if (!resizer || !panel || !preview) return;
-    const MIN_HEIGHT = 80;
-    resizer.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        e.preventDefault(); // keeps focus in the field being edited
-        resizer.setPointerCapture(e.pointerId);
-        resizer.classList.add('is-dragging');
-        const startY = e.clientY;
-        const startHeight = panel.offsetHeight;
-        const maxHeight = startHeight + preview.offsetHeight - MIN_HEIGHT;
-        const onMove = (ev) => {
-            const height = Math.max(MIN_HEIGHT, Math.min(maxHeight, startHeight + startY - ev.clientY));
-            panel.style.flex = `0 0 ${(100 * height) / panel.parentElement.clientHeight}%`;
-        };
-        resizer.addEventListener('pointermove', onMove);
-        resizer.addEventListener('lostpointercapture', () => {
-            resizer.removeEventListener('pointermove', onMove);
-            resizer.classList.remove('is-dragging');
-        }, { once: true });
-    });
-}
-initGlobalVarsResizer();
+// Drag the divider above the panel to resize it against the preview (shared code in app-panes.js).
+initStackDivider({
+    divider: document.getElementById('builder-gv-resizer'),
+    panel: document.getElementById('builder-global-vars-panel'),
+    above: document.getElementById('builder-preview-content'),
+    key: 'builder.gv',
+});
 
 function renderRandomVarRowHtml(v, i) {
     const nameOk = !v.name || RANDOM_VAR_NAME_RE.test(v.name.trim());
@@ -676,6 +686,8 @@ function renderRandomVarRowHtml(v, i) {
         ${v.type === 'float'
             ? `<input type="number" class="builder-input" min="0" step="1" value="${v.digits ?? 2}" oninput="updateRandomVar(${i}, 'digits', this.value)">`
             : '<span class="builder-rv-na">—</span>'}
+        <input type="checkbox" class="builder-rv-array" title="Sample an array of values" ${v.isArray ? 'checked' : ''} onchange="updateRandomVar(${i}, 'isArray', this.checked)">
+        <input type="number" class="builder-input ${!v.isArray || positiveIntOr(v.length, 0) ? '' : 'is-invalid'}" min="1" step="1" value="${v.length ?? 3}" ${v.isArray ? '' : 'disabled'} title="Number of values in the array" oninput="updateRandomVar(${i}, 'length', this.value, this)">
         <button type="button" class="btn-icon btn-danger" title="Delete random var" onclick="removeRandomVar(${i})"><span>🗑</span></button>
     `;
 }
@@ -700,6 +712,8 @@ function renderGlobalVarsPanel() {
                 <span class="builder-rv-head">Min</span>
                 <span class="builder-rv-head">Max</span>
                 <span class="builder-rv-head">Decimals</span>
+                <span class="builder-rv-head">Array</span>
+                <span class="builder-rv-head">Length</span>
                 <span></span>
                 ${randomVars.map(renderRandomVarRowHtml).join('')}
             </div>
@@ -714,8 +728,123 @@ function renderGlobalVarsPanel() {
         <div class="builder-gv-subhead">General Vars <em>(Typst code that can use the random vars and must end in a dictionary)</em></div>
         <textarea id="builder-global-vars" class="builder-textarea" rows="8" spellcheck="false" data-typst-mode="code" oninput="updateGeneralVars(this.value)">${escapeHtml(m.global_vars || '')}</textarea>
     `;
-    globalVarsPanelRendered = true;
+    globalVarsPanelRendered = 'globalVars';
     if (typeof enhanceTypstMarkupFields === 'function') enhanceTypstMarkupFields(panel);
+}
+
+// --- Default Points panel (same place as Global Vars) ---
+
+const DEFAULT_POINTS_TYPES = [
+    { type: 'multiple_choice', label: 'Multiple Choice', unit: 'per question' },
+    { type: 'true_false', label: 'True/False', unit: 'per statement' },
+    { type: 'fill_blank', label: 'Fill in the Blank', unit: 'per question' },
+    { type: 'essay', label: 'Free Response / Essay', unit: 'per question' },
+];
+
+// Values typed for types that are switched off, so switching back on restores them.
+const defaultPointsDrafts = {};
+
+function roundPoints(v) {
+    return Math.round(Number(v) * 100) / 100;
+}
+
+function normalizeDefaultPoints(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const { type } of DEFAULT_POINTS_TYPES) {
+        const v = Number(raw[type]);
+        if (raw[type] !== undefined && raw[type] !== null && raw[type] !== '' && Number.isFinite(v) && v >= 0) {
+            out[type] = roundPoints(v);
+        }
+    }
+    return out;
+}
+
+// The points a question gets from Default Points, or null when its type has no default.
+function defaultPointsFor(q) {
+    const defaults = builderState.master.default_points || {};
+    if (!q || typeof q !== 'object' || !(q.type in defaults)) return null;
+    const v = Number(defaults[q.type]);
+    if (q.type === 'true_false') return roundPoints(v * (Array.isArray(q.options) ? q.options.length : 0));
+    return v;
+}
+
+function forEachBuilderQuestion(fn) {
+    const m = builderState.master;
+    const walk = (list) => (list || []).forEach((item) => {
+        if (!item || typeof item !== 'object') return;
+        if ('pick' in item) walk(item.questions);
+        else fn(item);
+    });
+    if (m.use_sections) (m.sections || []).forEach((sec) => walk(sec.questions));
+    else walk(m.questions);
+}
+
+// Each question still stores its own points, so generation and grading need no change.
+function applyDefaultPoints() {
+    forEachBuilderQuestion((q) => {
+        const pts = defaultPointsFor(q);
+        if (pts !== null) q.points = pts;
+    });
+}
+
+function renderDefaultPointsPanel() {
+    const panel = document.getElementById('builder-global-vars-panel');
+    if (!panel) return;
+    const defaults = builderState.master.default_points || {};
+    panel.innerHTML = `
+        <div class="builder-gv-header">
+            <h3>Default Points</h3>
+            <button type="button" class="btn-icon" title="Close" onclick="toggleTopSetting('defaultPoints')"><span>✕</span></button>
+        </div>
+        <div class="builder-gv-subhead">Points for every question of a type <em>(turning one on overwrites those questions' points)</em></div>
+        <div class="builder-dp-table">
+            ${DEFAULT_POINTS_TYPES.map(({ type, label, unit }) => {
+                const on = type in defaults;
+                const value = on ? defaults[type] : (defaultPointsDrafts[type] ?? 1);
+                return `
+                    <label class="builder-checkbox-label">
+                        <input type="checkbox" ${on ? 'checked' : ''} onchange="setDefaultPointsEnabled('${type}', this.checked)">
+                        <span>${label}</span>
+                    </label>
+                    <input type="number" class="builder-input" step="any" min="0" value="${value}" ${on ? '' : 'disabled'} oninput="setDefaultPointsValue('${type}', this.value, this)">
+                    <span class="builder-dp-unit">${unit}</span>
+                `;
+            }).join('')}
+        </div>
+    `;
+    globalVarsPanelRendered = 'defaultPoints';
+}
+
+function parseDefaultPointsInput(value) {
+    const v = Number(value);
+    return value !== '' && Number.isFinite(v) && v >= 0 ? roundPoints(v) : null;
+}
+
+function setDefaultPointsEnabled(type, on) {
+    const m = builderState.master;
+    if (!m.default_points || typeof m.default_points !== 'object') m.default_points = {};
+    if (on) {
+        m.default_points[type] = parseDefaultPointsInput(String(defaultPointsDrafts[type] ?? 1)) ?? 1;
+    } else {
+        defaultPointsDrafts[type] = m.default_points[type];
+        delete m.default_points[type]; // questions keep their current points
+    }
+    renderDefaultPointsPanel();
+    renderBuilderUI();
+    scheduleQuestionPreview();
+}
+
+function setDefaultPointsValue(type, value, inputEl) {
+    const pts = parseDefaultPointsInput(value);
+    if (inputEl) inputEl.classList.toggle('is-invalid', pts === null);
+    if (pts === null) return;
+    defaultPointsDrafts[type] = pts;
+    const m = builderState.master;
+    if (!m.default_points || !(type in m.default_points)) return;
+    m.default_points[type] = pts;
+    renderBuilderUI();
+    scheduleQuestionPreview();
 }
 
 // --- Variable names suggested while typing (see typst-complete.js) ---
@@ -778,7 +907,7 @@ function removeRandomVar(i) {
 function updateRandomVar(i, field, value, inputEl) {
     const v = builderState.master.random_vars && builderState.master.random_vars[i];
     if (!v) return;
-    if (field === 'name' || field === 'type') {
+    if (field === 'name' || field === 'type' || field === 'isArray') {
         v[field] = value;
     } else {
         v[field] = value === '' ? '' : Number(value);
@@ -788,7 +917,8 @@ function updateRandomVar(i, field, value, inputEl) {
         inputEl.classList.toggle('is-invalid', !ok);
         inputEl.title = ok ? '' : 'Use letters, digits, _ or -, starting with a letter or _';
     }
-    if (field === 'type') renderGlobalVarsPanel();
+    if (field === 'length' && inputEl) inputEl.classList.toggle('is-invalid', !positiveIntOr(value, 0));
+    if (field === 'type' || field === 'isArray') renderGlobalVarsPanel();
     scheduleQuestionPreview();
 }
 
@@ -998,7 +1128,12 @@ function renderQuestionCardHtml(q, qIdx, isInsideBank, sIdx, bIdx) {
                 </div>
                 <div class="builder-points-row">
                     <label>Points:</label>
-                    <input type="number" step="any" min="0" class="builder-input-points" value="${q.points !== undefined && q.points !== null ? q.points : ''}" placeholder="0" oninput="updateQuestionField(${sIdx}, ${bIdx}, ${qIdx}, 'points', this.value === '' ? '' : Number(this.value))">
+                    ${defaultPointsFor(q) !== null ? `
+                        <input type="number" class="builder-input-points" value="${q.points}" readonly tabindex="-1" title="Set by Default Points">
+                        <span class="builder-points-note">set by Default Points</span>
+                    ` : `
+                        <input type="number" step="any" min="0" class="builder-input-points" value="${q.points !== undefined && q.points !== null ? q.points : ''}" placeholder="0" oninput="updateQuestionField(${sIdx}, ${bIdx}, ${qIdx}, 'points', this.value === '' ? '' : Number(this.value))">
+                    `}
                 </div>
                 <div class="builder-item-actions">
                     <button type="button" class="btn-icon" title="Duplicate" onclick="duplicateQuestion(${sIdx}, ${bIdx}, ${qIdx})"><span>📋</span></button>

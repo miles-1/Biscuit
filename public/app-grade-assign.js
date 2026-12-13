@@ -4,30 +4,30 @@
 async function startGrading() {
     setStartGradingLoading(true);
     const assnPath = document.getElementById('grade-assn-path').value;
-    async function uploadGradeContext({ useExistingTmp = false, replaceExistingTmp = false } = {}) {
+    async function uploadGradeContext({ ignoreOpenElsewhere = false } = {}) {
         const setupRes = await fetch('/api/upload_grade_context', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
                 assn_file: assnPath,
-                use_existing_tmp: useExistingTmp,
-                replace_existing_tmp: replaceExistingTmp
+                ignore_open_elsewhere: ignoreOpenElsewhere,
             })
         });
         return setupRes.json();
     }
     try {
+        // A session still open (e.g. switching files) saves what it has and closes first.
+        if (autosaveState.path && !(await closeGradingSession())) return;
         let setupData = await uploadGradeContext();
-        if (setupData.status === "confirm_existing_tmp") {
-            const choice = await pickExistingTmpOption(setupData.message);
-            if (choice === "cancel") {
-                return;
-            }
-            if (choice === "load_existing") {
-                setupData = await uploadGradeContext({ useExistingTmp: true });
-            } else if (choice === "replace_existing") {
-                setupData = await uploadGradeContext({ replaceExistingTmp: true });
-            }
+        if (setupData.status === "confirm_open_elsewhere") {
+            const openAnyway = await showConfirmModal({
+                title: 'Open On Another Computer?',
+                message: setupData.message,
+                confirmLabel: 'Open Anyway',
+                cancelLabel: 'Cancel',
+            });
+            if (!openAnyway) return;
+            setupData = await uploadGradeContext({ ignoreOpenElsewhere: true });
         }
         if (setupData.status !== "success") {
             showMessageModal({
@@ -65,9 +65,23 @@ async function startGrading() {
         gradeStep2.classList.add('hidden');
         currentAssnIndex = 0;
         renderAssignStep();
+        beginGradingAutosave(setupData.assn_file || assnPath);
+        showSyncFolderNoteOnce(setupData.assn_file || assnPath, setupData.sync_note);
     } finally {
         setStartGradingLoading(false);
     }
+}
+
+// A note (never blocking) that the file sits in a OneDrive/Dropbox/... folder, shown once per file
+// per app session.
+function showSyncFolderNoteOnce(path, note) {
+    if (!note) return;
+    const key = `biscuit.syncNoteShown.${path}`;
+    try {
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, '1');
+    } catch (_) { /* storage unavailable: just show it */ }
+    showMessageModal({ title: 'Synced Folder', message: note });
 }
 
 // The .assn carries its own copy of the roster from when the assignment was created. If the
@@ -155,6 +169,31 @@ function jumpToAssignAssn(index) { currentAssnIndex = parseInt(index); renderAss
 function prevAssn() { if (currentAssnIndex > 0) { currentAssnIndex--; renderAssignStep(); } }
 function nextAssn() { if (currentAssnIndex < assnIds.length - 1) { currentAssnIndex++; renderAssignStep(); } }
 
+// Drop the current assn from grading (e.g. a duplicate or stray scan). Its scan images stay in the
+// .assn, but it no longer appears in grading, the CSV, or feedback exports.
+async function deleteCurrentAssn() {
+    if (assnIds.length === 0) return;
+    const assnId = assnIds[currentAssnIndex];
+    if (assnIds.length === 1) {
+        showMessageModal({ title: 'Cannot Delete', message: 'This is the only assignment in the .assn file.' });
+        return;
+    }
+    const name = gradingData[assnId]?.name;
+    const ok = await showConfirmModal({
+        title: 'Delete Assignment?',
+        message: `Delete Assn ${assnId}${name ? ` (${name})` : ''} from grading? Any names, scores, and `
+            + `feedback for it will be removed.`,
+        confirmLabel: 'Delete',
+        cancelLabel: 'Cancel',
+    });
+    if (!ok) return;
+    delete gradingData[assnId];
+    scheduleAutosave();
+    assnIds.splice(currentAssnIndex, 1);
+    currentAssnIndex = Math.min(currentAssnIndex, assnIds.length - 1);
+    renderAssignStep();
+}
+
 async function assignCurrentName() {
     const name = document.getElementById('student-name-input').value.trim();
     if (!name) return;
@@ -163,6 +202,7 @@ async function assignCurrentName() {
     }
     const assnId = assnIds[currentAssnIndex];
     gradingData[assnId].name = name;
+    scheduleAutosave();
     updateAssignDropdown();
 
     // No student csv → assign and advance. With csv, unknown names still assign but warn and stay.
